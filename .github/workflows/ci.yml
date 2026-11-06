@@ -10,6 +10,19 @@ on:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: e2e_root_test_only
+          MYSQL_DATABASE: budget_backend_e2e_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pe2e_root_test_only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
 
     steps:
       - name: Check out code
@@ -33,3 +46,14 @@ jobs:
 
       - name: Test
         run: php scripts/test_all.php
+
+      - name: Test critical HTTP journeys
+        env:
+          MYSQL_PWD: e2e_root_test_only
+          BACKEND_E2E_TEST: "1"
+          DB_DSN: mysql:host=127.0.0.1;port=3306;dbname=budget_backend_e2e_test;charset=utf8mb4
+          DB_USER: root
+          DB_PASS: e2e_root_test_only
+        run: |
+          mysql --host=127.0.0.1 --user=root budget_backend_e2e_test < schema.sql
+          php scripts/test_http_e2e.php

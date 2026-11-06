@@ -275,3 +275,19 @@ Multi-method mutation remains intentionally disabled until the next phase.
   - `api_v1.md`
   - `openapi.yaml`
 - Production deployment steps for the frontend + backend stack live at `../docs/operations/deployment.md`.
+
+### Critical HTTP tests
+
+The CI and deployment checks exercise password sessions and CSRF, vault setup,
+and encrypted-record isolation through a real HTTP server and a disposable MySQL
+database. To run them locally, create an empty MySQL database named
+`budget_backend_e2e_test`, load `schema.sql` into it, and run:
+
+```sh
+BACKEND_E2E_TEST=1 \
+DB_DSN='mysql:host=127.0.0.1;port=3306;dbname=budget_backend_e2e_test;charset=utf8mb4' \
+DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
+```
+
+The script creates test accounts and records in that database and does not remove
+them. Use a disposable database; never point it at application data.
