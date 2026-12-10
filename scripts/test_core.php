@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+use App\Auth\PasswordPolicy;
 use App\Core\Config;
 use App\Http\RequestOrigin;
 use App\Http\HttpException;
@@ -11,6 +12,7 @@ use App\Http\Router;
 use App\Security\RateLimiter;
 use App\Support\ContextIconKeys;
 use App\Support\Str;
+use App\Support\UserProfileRules;
 
 require __DIR__ . '/../src/bootstrap.php';
 
@@ -44,6 +46,48 @@ try {
 $assert((bool) preg_match('/^tst_[a-f0-9]{20}$/', Str::randomId('tst')), 'random IDs retain the expected shape');
 $assert(count(ContextIconKeys::all()) === 33, 'context icon vocabulary remains stable');
 $assert(!ContextIconKeys::isValid('not-a-context-icon'), 'invalid context icon is rejected');
+
+// Password policy: one rule for every place a password is set.
+$passwordRejection = static function (string $password): ?string {
+    try {
+        PasswordPolicy::assertAcceptable($password);
+        return null;
+    } catch (HttpException $error) {
+        if ($error->status !== 422 || $error->errorCode !== 'VALIDATION_ERROR') throw $error;
+        $details = $error->details();
+        return ($details[0]['field'] ?? null) === 'password' ? (string) ($details[0]['message'] ?? '') : 'wrong field';
+    }
+};
+$assert($passwordRejection('') === 'must be at least 8 characters', 'empty password is rejected');
+$assert($passwordRejection(str_repeat('a', 7)) === 'must be at least 8 characters', '7-byte password is rejected');
+$assert($passwordRejection(str_repeat('a', 8)) === null, '8-byte password is accepted');
+$assert($passwordRejection(str_repeat('a', 72)) === null, '72-byte password is accepted');
+$assert($passwordRejection(str_repeat('a', 73)) === 'must be at most 72 bytes', '73-byte password is rejected instead of truncated');
+$assert($passwordRejection(str_repeat('é', 36)) === null, '72-byte multibyte password is accepted');
+$assert($passwordRejection(str_repeat('é', 37)) === 'must be at most 72 bytes', '74-byte multibyte password is rejected');
+$hash = PasswordPolicy::hash('correct horse battery');
+$assert(password_verify('correct horse battery', $hash) && !password_verify('correct horse battery!', $hash), 'policy hash verifies only the original password');
+try {
+    PasswordPolicy::hash(str_repeat('a', 73));
+    throw new RuntimeException('hash accepted an over-length password');
+} catch (HttpException $error) {
+    $assert($error->status === 422, 'hash refuses over-length passwords');
+}
+
+// Profile rules shared by the auth and profile endpoints.
+$defaults = ['appearance' => ['theme' => 'system'], 'onboarding' => ['dismissed' => false]];
+$assert(UserProfileRules::defaultPreferences() === $defaults, 'default preferences keep their shape');
+$assert(UserProfileRules::normalizePreferences(null) === $defaults, 'missing preferences fall back to defaults');
+$assert(UserProfileRules::normalizePreferences('not json') === $defaults, 'unparseable preferences fall back to defaults');
+$assert(UserProfileRules::normalizePreferences('{"appearance":{"theme":"dark"},"onboarding":{"dismissed":true}}') === ['appearance' => ['theme' => 'dark'], 'onboarding' => ['dismissed' => true]], 'stored JSON preferences are decoded');
+$assert(UserProfileRules::validatedPreferences(['appearance' => ['theme' => 'neon'], 'onboarding' => ['dismissed' => 'yes'], 'extra' => 1]) === $defaults, 'invalid preference values and unknown keys are dropped');
+$assert(UserProfileRules::normalizeAvatarUrl(' https://example.com/a.png ') === 'https://example.com/a.png', 'https avatar URL is accepted and trimmed');
+$assert(UserProfileRules::normalizeAvatarUrl('javascript:alert(1)') === null, 'non-http avatar URL is rejected');
+$assert(UserProfileRules::normalizeAvatarUrl('not a url') === null, 'malformed avatar URL is rejected');
+$assert(UserProfileRules::normalizeAvatarUrl('https://example.com/' . str_repeat('a', 500)) === null, 'avatar URL over 512 characters is rejected');
+$assert(UserProfileRules::normalizeAvatarUrl(null) === null, 'missing avatar URL stays null');
+$assert(UserProfileRules::isOnboardingComplete('Miguel'), 'display name completes onboarding');
+$assert(!UserProfileRules::isOnboardingComplete('   '), 'blank display name does not complete onboarding');
 
 // Request origin: forwarded values are honored only from the verified trusted proxy.
 $proxySecret = str_repeat('a1b2c3d4', 8);

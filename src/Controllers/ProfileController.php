@@ -9,6 +9,7 @@ use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\AuthMethodService;
+use App\Auth\PasswordPolicy;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
@@ -16,6 +17,7 @@ use App\Http\Response;
 use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
+use App\Support\UserProfileRules;
 use App\Privacy\RecentAuthGuard;
 use PDO;
 
@@ -107,7 +109,7 @@ final class ProfileController
         $current = $this->fetchPreferences($ctx->userId());
         $next = $current;
         $next['onboarding']['dismissed'] = $payload['onboarding_dismissed'];
-        $this->savePreferences($ctx->userId(), $this->validatedPreferences($next));
+        $this->savePreferences($ctx->userId(), UserProfileRules::validatedPreferences($next));
 
         return Response::json([
             'onboarding_dismissed' => (bool) $payload['onboarding_dismissed'],
@@ -332,16 +334,16 @@ final class ProfileController
     {
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
         if (!(bool) $ctx->user['email_verified']) throw new HttpException(403, 'FORBIDDEN', 'A verified account email is required before adding password sign-in.');
-        $password = (string) ($request->json()['password'] ?? ''); $this->validatePassword($password);
-        $this->methods->addPassword($ctx->userId(), password_hash($password, PASSWORD_DEFAULT));
+        $password = (string) ($request->json()['password'] ?? '');
+        $this->methods->addPassword($ctx->userId(), PasswordPolicy::hash($password));
         return $this->completeMethodMutation($request, $ctx, 'auth_method.connected', ['method' => 'password']);
     }
 
     public function changePassword(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
-        $password = (string) ($request->json()['password'] ?? ''); $this->validatePassword($password);
-        $this->methods->changePassword($ctx->userId(), password_hash($password, PASSWORD_DEFAULT));
+        $password = (string) ($request->json()['password'] ?? '');
+        $this->methods->changePassword($ctx->userId(), PasswordPolicy::hash($password));
         return $this->completeMethodMutation($request, $ctx, 'auth_method.password_changed', ['method' => 'password']);
     }
 
@@ -378,11 +380,6 @@ final class ProfileController
         return Response::json(['methods' => array_map(static fn(\App\Auth\AuthMethod $method): array => $method->toApi(), $this->methods->listForUser($ctx->userId()))]);
     }
 
-    private function validatePassword(string $password): void
-    {
-        if (strlen($password) < 8) throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [['field' => 'password', 'message' => 'must be at least 8 characters']]);
-    }
-
     private function hasPasswordCredential(int $userId): bool { return $this->methods->hasPassword($userId); }
 
     /** @param array<string,mixed> $user */
@@ -399,8 +396,8 @@ final class ProfileController
             'avatar_url' => $user['avatar_url'] !== null ? (string) $user['avatar_url'] : null,
             'email_verified' => (bool) $user['email_verified'],
             'created_at' => (string) $user['created_at'],
-            'onboarding_complete' => $this->isOnboardingComplete($userId, $displayName),
-            'user_preferences' => $this->normalizePreferences($user['user_preferences'] ?? null),
+            'onboarding_complete' => UserProfileRules::isOnboardingComplete($displayName),
+            'user_preferences' => UserProfileRules::normalizePreferences($user['user_preferences'] ?? null),
         ];
     }
 
@@ -425,8 +422,8 @@ final class ProfileController
             'avatar_url' => $row['avatar_url'] !== null ? (string) $row['avatar_url'] : null,
             'email_verified' => (bool) $row['email_verified'],
             'created_at' => (string) $row['created_at'],
-            'onboarding_complete' => $this->isOnboardingComplete((int) $row['id'], (string) $row['display_name']),
-            'user_preferences' => $this->normalizePreferences($row['user_preferences'] ?? null),
+            'onboarding_complete' => UserProfileRules::isOnboardingComplete((string) $row['display_name']),
+            'user_preferences' => UserProfileRules::normalizePreferences($row['user_preferences'] ?? null),
         ];
     }
 
@@ -441,58 +438,7 @@ final class ProfileController
             throw new HttpException(404, 'NOT_FOUND', 'User not found');
         }
 
-        return $this->normalizePreferences($row['user_preferences'] ?? null);
-    }
-
-    private function isOnboardingComplete(int $userId, string $displayName): bool
-    {
-        if (trim($displayName) === '') {
-            return false;
-        }
-
-        // Financial completion is encrypted-domain data and cannot be derived
-        // from the account/profile endpoint.
-        return true;
-    }
-
-    private function normalizeAvatarUrl(?string $avatarUrl): ?string
-    {
-        if ($avatarUrl === null) {
-            return null;
-        }
-
-        $candidate = trim($avatarUrl);
-        if ($candidate === '' || strlen($candidate) > 512) {
-            return null;
-        }
-
-        if (!filter_var($candidate, FILTER_VALIDATE_URL)) {
-            return null;
-        }
-
-        $scheme = strtolower((string) parse_url($candidate, PHP_URL_SCHEME));
-        if (!in_array($scheme, ['http', 'https'], true)) {
-            return null;
-        }
-
-        return $candidate;
-    }
-
-    /** @return array<string,mixed> */
-    private function normalizePreferences(mixed $raw): array
-    {
-        if (is_string($raw) && trim($raw) !== '') {
-            $decoded = json_decode($raw, true);
-            if (is_array($decoded)) {
-                return $this->validatedPreferences($decoded);
-            }
-        }
-
-        if (is_array($raw)) {
-            return $this->validatedPreferences($raw);
-        }
-
-        return $this->defaultPreferences();
+        return UserProfileRules::normalizePreferences($row['user_preferences'] ?? null);
     }
 
     /** @param array<string,mixed> $current
@@ -550,47 +496,7 @@ final class ProfileController
             ]);
         }
 
-        return $this->validatedPreferences($next);
-    }
-
-    /** @param array<string,mixed> $preferences
-     *  @return array<string,mixed>
-     */
-    private function validatedPreferences(array $preferences): array
-    {
-        $defaults = $this->defaultPreferences();
-        $appearance = is_array($preferences['appearance'] ?? null) ? $preferences['appearance'] : [];
-        $theme = (string) ($appearance['theme'] ?? $defaults['appearance']['theme']);
-        $onboarding = is_array($preferences['onboarding'] ?? null) ? $preferences['onboarding'] : [];
-        $dismissed = is_bool($onboarding['dismissed'] ?? null)
-            ? $onboarding['dismissed']
-            : $defaults['onboarding']['dismissed'];
-
-        if (!in_array($theme, ['light', 'dark', 'system'], true)) {
-            $theme = $defaults['appearance']['theme'];
-        }
-
-        return [
-            'appearance' => [
-                'theme' => $theme,
-            ],
-            'onboarding' => [
-                'dismissed' => $dismissed,
-            ],
-        ];
-    }
-
-    /** @return array<string,mixed> */
-    private function defaultPreferences(): array
-    {
-        return [
-            'appearance' => [
-                'theme' => 'system',
-            ],
-            'onboarding' => [
-                'dismissed' => false,
-            ],
-        ];
+        return UserProfileRules::validatedPreferences($next);
     }
 
     /** @return array<string,mixed> */

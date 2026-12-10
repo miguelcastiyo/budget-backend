@@ -1363,7 +1363,8 @@ components:
         password:
           type: string
           minLength: 8
-          maxLength: 128
+          maxLength: 72
+          description: "At least 8 characters and at most 72 bytes when UTF-8 encoded (bcrypt limit). Longer passwords are rejected, not truncated."
       required: [invite_token, display_name, password]
 
     AcceptInviteGoogleRequest:
@@ -1429,6 +1430,8 @@ components:
         password:
           type: string
           minLength: 8
+          maxLength: 72
+          description: "At least 8 characters and at most 72 bytes when UTF-8 encoded (bcrypt limit). Longer passwords are rejected, not truncated."
       required: [reset_token, password]
 
     PasswordResetConfirmedResponse:
@@ -1777,6 +1780,8 @@ components:
         password:
           type: string
           minLength: 8
+          maxLength: 72
+          description: "At least 8 characters and at most 72 bytes when UTF-8 encoded (bcrypt limit). Longer passwords are rejected, not truncated."
 
     Profile:
       type: object

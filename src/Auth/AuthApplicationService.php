@@ -13,6 +13,7 @@ use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Http\RequestOrigin;
 use App\Support\Str;
+use App\Support\UserProfileRules;
 use PDO;
 
 final class AuthApplicationService
@@ -352,9 +353,10 @@ SQL;
         $password = (string) ($payload['password'] ?? '');
         $clientType = (string) ($payload['client_type'] ?? 'web');
 
-        if ($inviteToken === '' || $displayName === '' || strlen($password) < 8) {
+        if ($inviteToken === '' || $displayName === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
+        PasswordPolicy::assertAcceptable($password);
         if (!in_array($clientType, ['web', 'native'], true)) {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                 ['field' => 'client_type', 'message' => 'must be web or native'],
@@ -375,7 +377,7 @@ SQL;
             $insertUser = $this->pdo->prepare(
                 'INSERT INTO users (email, display_name, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, 1, :role, \'vault_setup_required\')'
             );
-            $passwordHash = password_hash($password, PASSWORD_DEFAULT);
+            $passwordHash = PasswordPolicy::hash($password);
             $insertUser->execute([
                 ':email' => $email,
                 ':display_name' => $displayName,
@@ -433,7 +435,7 @@ SQL;
 
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
         $invitation = $this->getActiveInvitationByToken($inviteToken);
-        $googleAvatarUrl = $this->normalizeAvatarUrl($googleIdentity['picture'] ?? null);
+        $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
 
         if (strtolower((string) $invitation['email']) !== strtolower($googleIdentity['email'])) {
             throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
@@ -548,7 +550,7 @@ SQL;
         }
 
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
-        $googleAvatarUrl = $this->normalizeAvatarUrl($googleIdentity['picture'] ?? null);
+        $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
 
         $identity = $this->identities->findByProviderSubject('google', (string) $googleIdentity['subject']);
         if ($identity) {
@@ -832,7 +834,7 @@ SQL;
             ]);
         }
 
-        $this->validatePassword($password);
+        PasswordPolicy::assertAcceptable($password);
         $resetTokenHash = Str::hashSha256($resetToken);
 
         $stmt = $this->pdo->prepare(
@@ -859,7 +861,7 @@ SQL;
 
         $this->pdo->beginTransaction();
         try {
-            $passwordHash = password_hash($password, PASSWORD_DEFAULT);
+            $passwordHash = PasswordPolicy::hash($password);
             $this->passwords->updateHash((int) $row['user_id'], $passwordHash);
 
             $markUsed = $this->pdo->prepare("UPDATE password_reset_requests SET status = 'used', used_at = UTC_TIMESTAMP() WHERE id = :id");
@@ -1005,8 +1007,8 @@ SQL;
                 'display_name' => (string) $user['display_name'],
                 'role' => (string) $user['role'],
                 'avatar_url' => $user['avatar_url'] !== null ? (string) $user['avatar_url'] : null,
-                'onboarding_complete' => $this->isOnboardingComplete($userId, (string) $user['display_name']),
-                'user_preferences' => $this->normalizePreferences($user['user_preferences'] ?? null),
+                'onboarding_complete' => UserProfileRules::isOnboardingComplete((string) $user['display_name']),
+                'user_preferences' => UserProfileRules::normalizePreferences($user['user_preferences'] ?? null),
             ],
             'session' => [
                 'session_id' => $session['session_id'],
@@ -1029,60 +1031,6 @@ SQL;
             $this->config->getInt('SESSION_TTL_HOURS', 168) * 3600
         );
         return $response->withHeader('Set-Cookie', $cookie);
-    }
-
-    /** @return array<string,mixed> */
-    private function normalizePreferences(mixed $raw): array
-    {
-        if (is_string($raw) && trim($raw) !== '') {
-            $decoded = json_decode($raw, true);
-            if (is_array($decoded)) {
-                return $this->validatedPreferences($decoded);
-            }
-        }
-
-        if (is_array($raw)) {
-            return $this->validatedPreferences($raw);
-        }
-
-        return $this->defaultPreferences();
-    }
-
-    /** @param array<string,mixed> $preferences
-     *  @return array<string,mixed>
-     */
-    private function validatedPreferences(array $preferences): array
-    {
-        $appearance = is_array($preferences['appearance'] ?? null) ? $preferences['appearance'] : [];
-        $theme = (string) ($appearance['theme'] ?? 'system');
-        if (!in_array($theme, ['light', 'dark', 'system'], true)) {
-            $theme = 'system';
-        }
-
-        $onboarding = is_array($preferences['onboarding'] ?? null) ? $preferences['onboarding'] : [];
-        $dismissed = is_bool($onboarding['dismissed'] ?? null) ? $onboarding['dismissed'] : false;
-
-        return [
-            'appearance' => [
-                'theme' => $theme,
-            ],
-            'onboarding' => [
-                'dismissed' => $dismissed,
-            ],
-        ];
-    }
-
-    /** @return array<string,mixed> */
-    private function defaultPreferences(): array
-    {
-        return [
-            'appearance' => [
-                'theme' => 'system',
-            ],
-            'onboarding' => [
-                'dismissed' => false,
-            ],
-        ];
     }
 
     private function sendInviteEmail(
@@ -1198,15 +1146,6 @@ HTML;
         return $expiresAt->format('Y-m-d H:i:s');
     }
 
-    private function validatePassword(string $password): void
-    {
-        if (strlen($password) < 8) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'password', 'message' => 'must be at least 8 characters'],
-            ]);
-        }
-    }
-
     private function resolveGoogleDisplayName(?string $googleName, string $email, string $inviteeName = ''): string
     {
         $candidate = trim((string) ($googleName ?? ''));
@@ -1236,36 +1175,6 @@ HTML;
             ':avatar_url' => $avatarUrl,
             ':id' => $userId,
         ]);
-    }
-
-    private function normalizeAvatarUrl(?string $avatarUrl): ?string
-    {
-        if ($avatarUrl === null) {
-            return null;
-        }
-
-        $candidate = trim($avatarUrl);
-        if ($candidate === '' || strlen($candidate) > 512) {
-            return null;
-        }
-
-        if (!filter_var($candidate, FILTER_VALIDATE_URL)) {
-            return null;
-        }
-
-        $scheme = strtolower((string) parse_url($candidate, PHP_URL_SCHEME));
-        if (!in_array($scheme, ['http', 'https'], true)) {
-            return null;
-        }
-
-        return $candidate;
-    }
-
-    private function isOnboardingComplete(int $userId, string $displayName): bool
-    {
-        // Financial completion is encrypted-domain data and cannot be derived
-        // from the account/profile endpoint.
-        return trim($displayName) !== '';
     }
 
     private function sessionCookieAttributes(): string

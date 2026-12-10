@@ -238,6 +238,7 @@ Response `200`:
 Frontend behavior:
 - This route is the required account-creation path for invited users who are not completing onboarding with Google.
 - It is not a sign-in route and should be presented as password setup / account creation in the UI.
+- Password rule (shared by invite acceptance, password reset confirm, and `POST`/`PATCH /me/auth-methods/password`): at least 8 characters and at most 72 bytes when UTF-8 encoded. Violations return `422 VALIDATION_ERROR` with a `password` field detail (`must be at least 8 characters` or `must be at most 72 bytes`). Sign-in does not apply the maximum.
 
 Request:
 ```json
