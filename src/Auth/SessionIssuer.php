@@ -29,7 +29,7 @@ final class SessionIssuer
     }
 
     /** @return array{session_id:string,expires_at:string,token:string,csrf_token:string} */
-    public function create(int $userId, string $clientType, Request $request, ?string $existingDeviceId = null): array
+    public function create(int $userId, string $clientType, Request $request): array
     {
         $sessionId = Str::randomId('ses');
         $secret = Str::randomHex(20);
@@ -40,24 +40,21 @@ final class SessionIssuer
         $ttlHours = $this->config->getInt('SESSION_TTL_HOURS', 168);
         $expiresAt = gmdate('Y-m-d H:i:s', time() + ($ttlHours * 3600));
 
-        $hasDeviceId = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite' || array_filter($this->pdo->query('PRAGMA table_info(user_sessions)')->fetchAll(), static fn (array $column): bool => (string) ($column['name'] ?? '') === 'device_id') !== [];
-        $stmt = $this->pdo->prepare($hasDeviceId
-            ? 'INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, ip_address, user_agent, last_seen_at, last_authenticated_at, expires_at) VALUES (:session_id, :user_id, :device_id, :session_secret_hash, :csrf_token_hash, :client_type, :ip_address, :user_agent, UTC_TIMESTAMP(), UTC_TIMESTAMP(), :expires_at)'
-            : 'INSERT INTO user_sessions (session_id, user_id, session_secret_hash, csrf_token_hash, client_type, ip_address, user_agent, last_seen_at, last_authenticated_at, expires_at) VALUES (:session_id, :user_id, :session_secret_hash, :csrf_token_hash, :client_type, :ip_address, :user_agent, UTC_TIMESTAMP(), UTC_TIMESTAMP(), :expires_at)'
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, ip_address, user_agent, last_seen_at, last_authenticated_at, expires_at) VALUES (:session_id, :user_id, :device_id, :session_secret_hash, :csrf_token_hash, :client_type, :ip_address, :user_agent, UTC_TIMESTAMP(), UTC_TIMESTAMP(), :expires_at)'
         );
 
-        $parameters = [
+        $stmt->execute([
             ':session_id' => $sessionId,
             ':user_id' => $userId,
+            ':device_id' => $this->deviceId($request),
             ':session_secret_hash' => $sessionSecretHash,
             ':csrf_token_hash' => $csrfTokenHash,
             ':client_type' => $clientType,
             ':ip_address' => $this->sessionIpAddress($request),
             ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
             ':expires_at' => $expiresAt,
-        ];
-        if ($hasDeviceId) $parameters[':device_id'] = $existingDeviceId !== null && $existingDeviceId !== '' ? $existingDeviceId : $this->deviceId($request);
-        $stmt->execute($parameters);
+        ]);
 
         $lookup = $this->pdo->prepare('SELECT expires_at FROM user_sessions WHERE session_id = :session_id LIMIT 1');
         $lookup->execute([':session_id' => $sessionId]);

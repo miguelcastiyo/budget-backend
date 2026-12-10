@@ -53,15 +53,14 @@ final class AuthService
         [$sessionId, $sessionSecret] = $parts;
         $sessionSecretHash = Str::hashSha256($sessionSecret);
 
-        $sessionCreatedAt = $this->sessionCreatedAtExpression();
         $sql = <<<SQL
 SELECT
   us.session_id,
-  {$this->sessionDeviceIdExpression()},
+  us.device_id AS device_id,
   us.csrf_token_hash,
   us.last_seen_at,
   us.last_authenticated_at AS session_last_authenticated_at,
-  {$sessionCreatedAt},
+  us.created_at AS session_created_at,
   u.id,
   u.email,
   u.display_name,
@@ -140,29 +139,5 @@ SQL;
         }
 
         return $lastSeenUnix <= (time() - $intervalSeconds);
-    }
-
-    private function sessionCreatedAtExpression(): string
-    {
-        if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite') {
-            return 'us.created_at AS session_created_at';
-        }
-
-        $columns = $this->pdo->query('PRAGMA table_info(user_sessions)')->fetchAll();
-        foreach ($columns as $column) {
-            if ((string) ($column['name'] ?? '') === 'created_at') {
-                return 'us.created_at AS session_created_at';
-            }
-        }
-
-        return 'NULL AS session_created_at';
-    }
-
-    private function sessionDeviceIdExpression(): string
-    {
-        if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'sqlite') return 'us.device_id AS device_id';
-        $columns = $this->pdo->query('PRAGMA table_info(user_sessions)')->fetchAll();
-        foreach ($columns as $column) if ((string) ($column['name'] ?? '') === 'device_id') return 'us.device_id AS device_id';
-        return 'NULL AS device_id';
     }
 }

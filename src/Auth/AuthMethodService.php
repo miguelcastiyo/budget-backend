@@ -90,10 +90,7 @@ final class AuthMethodService
     {
         $this->pdo->beginTransaction();
         try {
-            $lock = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'sqlite'
-                ? 'SELECT id FROM users WHERE id = :user_id'
-                : 'SELECT id FROM users WHERE id = :user_id FOR UPDATE';
-            $stmt = $this->pdo->prepare($lock);
+            $stmt = $this->pdo->prepare('SELECT id FROM users WHERE id = :user_id FOR UPDATE');
             $stmt->execute([':user_id' => $userId]);
             if (!$stmt->fetch()) throw new HttpException(404, 'NOT_FOUND', 'User not found.');
             $operation();

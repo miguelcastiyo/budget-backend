@@ -48,4 +48,16 @@ foreach (['budget_settings', 'transactions', 'recurring_expenses', 'csv_import_r
     }
 }
 
-echo "Runtime source boundary passed: public App wiring and profile handling contain no retired plaintext financial dependencies\n";
+// Production code targets MySQL/MariaDB only. Driver-specific setup for tests
+// (e.g. an in-memory SQLite database) belongs in the test script, not in src/.
+$sources = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root . '/src', FilesystemIterator::SKIP_DOTS));
+foreach ($sources as $file) {
+    if ($file->getExtension() !== 'php') continue;
+    $code = (string) file_get_contents($file->getPathname());
+    if (preg_match('/\bPRAGMA\b|[\'"]sqlite[\'":]/i', $code, $match) === 1) {
+        $relative = substr($file->getPathname(), strlen($root) + 1);
+        throw new RuntimeException("{$relative} contains test-database branching ({$match[0]}); keep driver-specific setup in test scripts");
+    }
+}
+
+echo "Runtime source boundary passed: public App wiring and profile handling contain no retired plaintext financial dependencies, and src/ has no test-database branches\n";
