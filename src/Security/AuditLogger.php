@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Security;
 
+use App\Http\RequestOrigin;
 use App\Http\Request;
 use App\Monitoring\OperationalMetadata;
 use App\Support\Str;
@@ -11,7 +12,10 @@ use PDO;
 
 final class AuditLogger
 {
-    public function __construct(private readonly PDO $pdo)
+    public function __construct(
+        private readonly PDO $pdo,
+        private readonly ?RequestOrigin $requestOrigin = null
+    )
     {
     }
 
@@ -61,7 +65,7 @@ final class AuditLogger
             ':action' => $action,
             ':target_type' => $targetType,
             ':target_id' => $targetId,
-            ':ip_address' => $this->ipAddress(),
+            ':ip_address' => $this->ipAddress($request),
             ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
             ':metadata' => $metadataJson,
         ]);
@@ -75,9 +79,11 @@ final class AuditLogger
         return OperationalMetadata::allowList($metadata);
     }
 
-    private function ipAddress(): ?string
+    private function ipAddress(Request $request): ?string
     {
-        $ip = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
-        return $ip === '' ? null : substr($ip, 0, 45);
+        $ip = $this->requestOrigin !== null
+            ? $this->requestOrigin->clientIp($request)
+            : trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        return ($ip === '' || $ip === 'unknown') ? null : substr($ip, 0, 45);
     }
 }

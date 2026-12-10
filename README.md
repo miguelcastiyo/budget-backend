@@ -113,8 +113,28 @@ Configure runtime/security flags:
 APP_ENV=local # set to production in prod
 APP_DEBUG=true # set to false in prod
 SESSION_COOKIE_SECURE= # true|false, empty = auto by APP_ENV
-TRUST_PROXY_HEADERS=false # true behind trusted reverse proxy
+TRUSTED_PROXY_SECRET= # shared with the frontend proxy; empty = always use REMOTE_ADDR
 ```
+
+### Client IP and proxy trust
+
+Rate limiting, audit logs and session records all identify the client through
+`App\Http\RequestOrigin`. The backend never reads `X-Forwarded-For` or
+`X-Forwarded-Proto`.
+
+- Requests without a valid proxy secret (direct browser calls, native clients,
+  monitors) are identified by `REMOTE_ADDR`, so nginx must pass the real TCP
+  peer (`fastcgi_param REMOTE_ADDR $remote_addr;`, the default) and must not
+  rewrite it with `real_ip_header`.
+- The frontend's Next.js proxy (`budget-frontend/proxy.ts`) forwards
+  `/api/v1/*` from Vercel. It sends `X-Budget-Proxy-Secret`,
+  `X-Budget-Client-IP` and `X-Budget-Client-Proto`. The backend honors the
+  last two only when the secret matches `TRUSTED_PROXY_SECRET` (constant-time
+  compare, minimum 32 characters).
+- Generate the secret with `openssl rand -hex 32` and set the same value as
+  `TRUSTED_PROXY_SECRET` in the backend environment and in the Vercel project
+  (server-only, never `NEXT_PUBLIC_`). Rotate by updating both.
+
 Configure WebAuthn Quick Unlock explicitly:
 ```bash
 WEBAUTHN_RP_ID=budget.example.com

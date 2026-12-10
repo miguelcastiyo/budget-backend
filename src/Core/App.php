@@ -25,6 +25,7 @@ use App\Controllers\VaultController;
 use App\Controllers\QuickUnlockController;
 use App\Controllers\EncryptedRecordController;
 use App\Database\Connection;
+use App\Http\RequestOrigin;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Http\Response;
@@ -50,7 +51,8 @@ final class App
         private readonly Router $router,
         private readonly Config $config,
         private readonly RateLimiter $rateLimiter,
-        private readonly ErrorReporter $errorReporter
+        private readonly ErrorReporter $errorReporter,
+        private readonly RequestOrigin $requestOrigin
     ) {
     }
 
@@ -65,7 +67,8 @@ final class App
         $rateLimiter = new RateLimiter($config);
         $structuredLogger = new StructuredLogger($config);
         $errorReporter = new ErrorReporter($config, $structuredLogger);
-        $auditLogger = new AuditLogger($pdo);
+        $requestOrigin = new RequestOrigin($config);
+        $auditLogger = new AuditLogger($pdo, $requestOrigin);
         $googleTokenVerifier = new GoogleTokenVerifier($config, $structuredLogger);
         $authIdentities = new AuthIdentityRepository($pdo);
         $passwordCredentials = new PasswordCredentialRepository($pdo);
@@ -81,7 +84,7 @@ final class App
         $auditLogController = new AuditLogController($pdo, $auth);
         $recentAuth = new \App\Privacy\RecentAuthGuard($config);
         $profileController = new ProfileController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $authMethods, $recentAuth);
-        $healthController = new HealthController($structuredLogger);
+        $healthController = new HealthController($structuredLogger, $requestOrigin);
         $financialStates = new FinancialPrivacyStateService($pdo);
         $vaultRepository = new VaultRepository($pdo);
         $privacyStatusController = new PrivacyStatusController($auth, $financialStates);
@@ -150,7 +153,7 @@ final class App
 
         $add('GET', '/me/audit-logs', fn(Request $request) => $auditLogController->list($request));
 
-        return new self($router, $config, $rateLimiter, $errorReporter);
+        return new self($router, $config, $rateLimiter, $errorReporter, $requestOrigin);
     }
 
     public function handle(Request $request): Response
@@ -342,18 +345,7 @@ final class App
 
     private function clientIdentifier(Request $request): string
     {
-        $trustProxy = $this->config->getBool('TRUST_PROXY_HEADERS', false);
-        if ($trustProxy) {
-            $forwardedFor = trim((string) ($request->header('X-Forwarded-For') ?? ''));
-            if ($forwardedFor !== '') {
-                $firstIp = trim(explode(',', $forwardedFor)[0] ?? '');
-                if ($firstIp !== '') {
-                    return $firstIp;
-                }
-            }
-        }
-
-        return (string) ($_SERVER['REMOTE_ADDR'] ?? 'unknown');
+        return $this->requestOrigin->clientIp($request);
     }
 
     private function debugModeEnabled(): bool
@@ -376,29 +368,13 @@ final class App
             ->withHeader('Cross-Origin-Resource-Policy', 'same-origin')
             ->withHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
 
-        if ($this->requestIsHttps($request)) {
+        if ($this->requestOrigin->isHttps($request)) {
             $response = $response->withHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
         }
 
         return $response;
     }
 
-    private function requestIsHttps(Request $request): bool
-    {
-        $https = strtolower((string) ($_SERVER['HTTPS'] ?? ''));
-        if ($https === 'on' || $https === '1') {
-            return true;
-        }
-
-        if ($this->config->getBool('TRUST_PROXY_HEADERS', false)) {
-            $proto = strtolower(trim((string) ($request->header('X-Forwarded-Proto') ?? '')));
-            if ($proto === 'https') {
-                return true;
-            }
-        }
-
-        return false;
-    }
 
     private function requestId(Request $request): string
     {

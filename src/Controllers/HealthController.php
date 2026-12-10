@@ -5,13 +5,17 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Http\Request;
+use App\Http\RequestOrigin;
 use App\Http\Response;
 use App\Monitoring\StructuredLogger;
 use Throwable;
 
 final class HealthController
 {
-    public function __construct(private readonly ?StructuredLogger $logger = null)
+    public function __construct(
+        private readonly ?StructuredLogger $logger = null,
+        private readonly ?RequestOrigin $requestOrigin = null
+    )
     {
     }
 
@@ -76,8 +80,10 @@ final class HealthController
             ->withHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
 
         $https = strtolower((string) ($_SERVER['HTTPS'] ?? ''));
-        $forwardedProto = strtolower(trim((string) ($request->header('X-Forwarded-Proto') ?? '')));
-        if ($https === 'on' || $https === '1' || $forwardedProto === 'https') {
+        $isHttps = $this->requestOrigin !== null
+            ? $this->requestOrigin->isHttps($request)
+            : ($https === 'on' || $https === '1');
+        if ($isHttps) {
             $response = $response->withHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
         }
 

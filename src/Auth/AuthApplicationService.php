@@ -11,6 +11,7 @@ use App\Http\Response;
 use App\Mail\InviteEmailTemplate;
 use App\Mail\Mailer;
 use App\Security\AuditLogger;
+use App\Http\RequestOrigin;
 use App\Support\Str;
 use PDO;
 
@@ -959,7 +960,7 @@ SQL;
             ':session_secret_hash' => $sessionSecretHash,
             ':csrf_token_hash' => $csrfTokenHash,
             ':client_type' => $clientType,
-            ':ip_address' => $_SERVER['REMOTE_ADDR'] ?? null,
+            ':ip_address' => $this->sessionIpAddress($request),
             ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
             ':expires_at' => $expiresAt,
         ];
@@ -1290,4 +1291,9 @@ HTML;
         return strtolower(trim((string) $this->config->get('APP_ENV', 'local'))) === 'production';
     }
 
+    private function sessionIpAddress(Request $request): ?string
+    {
+        $ip = (new RequestOrigin($this->config))->clientIp($request);
+        return $ip === 'unknown' ? null : substr($ip, 0, 45);
+    }
 }
