@@ -232,16 +232,16 @@ $withEnv(['TRUSTED_PROXY_SECRET' => ''], static function (Config $config) use ($
 $probe = static fn (string $method, string $path): ?Response => App::probe(new Request($method, $path, '', [], [], [], [], ['X-Request-ID' => 'trace-probe-1']));
 $previousErrorLog = ini_set('error_log', '/dev/null');
 $withEnv(['DB_DSN' => 'mysql:host=127.0.0.1;port=1;dbname=unreachable', 'DB_CONNECT_TIMEOUT_SECONDS' => '1', 'TRUSTED_PROXY_SECRET' => ''], static function () use ($assert, $probe, $expectedSecurityHeaders): void {
-    foreach ([['POST', '/health'], ['GET', '/me'], ['GET', '/healthz'], ['GET', '/api/v1/healthz'], ['HEAD', '/ready']] as [$method, $path]) {
+    foreach ([['GET', '/health'], ['GET', '/ready'], ['POST', '/api/v1/health'], ['GET', '/api/v1/me'], ['GET', '/api/v1/healthz'], ['HEAD', '/api/v1/ready']] as [$method, $path]) {
         $assert($probe($method, $path) === null, "probe ignores {$method} {$path}");
     }
-    foreach (['/health', '/api/v1/health'] as $path) {
+    foreach (['/api/v1/health'] as $path) {
         $live = $probe('GET', $path);
         $body = json_decode((string) $live?->body, true);
         $assert($live !== null && $live->status === 200 && ($body['ok'] ?? null) === true && ($body['check'] ?? null) === 'health', "{$path} is alive even with the database unreachable");
         $assert(array_intersect_assoc($expectedSecurityHeaders, $live->headers) === $expectedSecurityHeaders && ($live->headers['X-Request-ID'] ?? null) === 'trace-probe-1', "{$path} carries the shared security headers");
     }
-    foreach (['/ready', '/api/v1/ready'] as $path) {
+    foreach (['/api/v1/ready'] as $path) {
         $ready = $probe('GET', $path);
         $body = json_decode((string) $ready?->body, true);
         $assert($ready !== null && $ready->status === 503 && ($body['ok'] ?? null) === false && ($body['dependencies']['database'] ?? null) === 'error', "{$path} reports an unreachable database as 503");
@@ -262,7 +262,7 @@ $unreachableDb = ['DB_DSN' => 'mysql:host=127.0.0.1;port=1;dbname=unreachable', 
 $expectedErrorBody = ['error' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error', 'details' => []]];
 
 $withEnv($unreachableDb + ['APP_ENV' => 'production', 'APP_DEBUG' => 'true'], static function () use ($assert, $serve, $expectedErrorBody, $expectedSecurityHeaders): void {
-    $failed = $serve('/me', 'trace-startup-prod');
+    $failed = $serve('/api/v1/me', 'trace-startup-prod');
     $assert($failed->status === 500, 'startup failure returns 500, got ' . $failed->status);
     $assert(json_decode($failed->body, true) === $expectedErrorBody, 'production startup failure returns the plain error envelope: ' . $failed->body);
     $assert(($failed->headers['Content-Type'] ?? null) === 'application/json', 'startup failure is JSON');
@@ -271,14 +271,14 @@ $withEnv($unreachableDb + ['APP_ENV' => 'production', 'APP_DEBUG' => 'true'], st
     $assert($serve('/api/v1/health', 'trace-startup-live')->status === 200, 'liveness still answers while the app cannot start');
 });
 $withEnv($unreachableDb + ['APP_ENV' => 'local', 'APP_DEBUG' => 'true'], static function () use ($assert, $serve): void {
-    $body = json_decode($serve('/me', 'trace-startup-debug')->body, true);
+    $body = json_decode($serve('/api/v1/me', 'trace-startup-debug')->body, true);
     $assert(($body['error']['debug']['type'] ?? null) === 'PDOException', 'local debug mode names the exception type');
 });
 
 ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
 $logLines = array_values(array_filter(file($startupLog, FILE_IGNORE_NEW_LINES) ?: [], static fn (string $line): bool => str_contains($line, 'trace-startup-prod')));
 @unlink($startupLog);
-$assert(count($logLines) === 1 && str_contains($logLines[0], 'server_error') && str_contains($logLines[0], '/me') && str_contains($logLines[0], '500'), 'startup failure is logged once with request ID, route and status: ' . json_encode($logLines));
+$assert(count($logLines) === 1 && str_contains($logLines[0], 'server_error') && str_contains($logLines[0], '/api/v1/me') && str_contains($logLines[0], '500'), 'startup failure is logged once with request ID, route and status: ' . json_encode($logLines));
 $assert(@stream_socket_accept($webhookListener, 0) === false, 'startup failure must not call the alert webhook');
 fclose($webhookListener);
 

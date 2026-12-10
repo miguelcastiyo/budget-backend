@@ -56,10 +56,10 @@ final class App
     }
 
     /**
-     * Answers liveness (/health) and readiness (/ready) probes, with or without
-     * the /api/v1 prefix, without building the app. create() opens the database
-     * connection, and /health must never touch the database; /ready reports a
-     * database outage as JSON 503 instead of failing during app construction.
+     * Answers the liveness (/api/v1/health) and readiness (/api/v1/ready) probes
+     * without building the app. create() opens the database connection, and
+     * /health must never touch the database; /ready reports a database outage
+     * as JSON 503 instead of failing during app construction.
      * Returns null for every other request.
      */
     public static function probe(Request $request): ?Response
@@ -69,8 +69,8 @@ final class App
         }
 
         $check = match ($request->path) {
-            '/health', '/api/v1/health' => 'health',
-            '/ready', '/api/v1/ready' => 'ready',
+            '/api/v1/health' => 'health',
+            '/api/v1/ready' => 'ready',
             default => null,
         };
         if ($check === null) {
@@ -148,8 +148,8 @@ final class App
         $router = new Router();
 
         $add = static function (string $method, string $path, callable $handler) use ($router): void {
+            // The API exists only under /api/v1; unprefixed paths are not routes (404).
             $router->add($method, '/api/v1' . $path, $handler);
-            $router->add($method, $path, $handler);
         };
 
         $add('GET', '/auth/invitations', fn(Request $request) => $invitationController->list($request));

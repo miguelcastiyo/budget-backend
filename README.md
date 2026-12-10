@@ -218,6 +218,8 @@ php scripts/seed_owner.php you@example.com "Your Name" "StrongPassword123!"
 php -S localhost:8000 -t public
 ```
 
+All endpoints are served under `/api/v1`; unprefixed paths return 404.
+
 Health check:
 ```bash
 curl http://localhost:8000/api/v1/health

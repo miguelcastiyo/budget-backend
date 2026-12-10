@@ -30,11 +30,14 @@ fclose($pipes[0]);
 
 function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
 function request(string $method, string $path, ?array $body = null, string $cookie = '', string $csrf = ''): array {
+    return rawRequest($method, '/api/v1' . $path, $body, $cookie, $csrf);
+}
+function rawRequest(string $method, string $fullPath, ?array $body = null, string $cookie = '', string $csrf = ''): array {
     global $address;
     $headers = ['Content-Type: application/json'];
     if ($cookie !== '') $headers[] = 'Cookie: ' . $cookie;
     if ($csrf !== '') $headers[] = 'X-CSRF-Token: ' . $csrf;
-    $ch = curl_init('http://' . $address . '/api/v1' . $path);
+    $ch = curl_init('http://' . $address . $fullPath);
     curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_TIMEOUT => 10]);
     if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body, JSON_THROW_ON_ERROR));
     $response = curl_exec($ch);
@@ -89,6 +92,14 @@ try {
     expectStatus($ready, 200, 'readiness probe');
     check(($ready[1]['dependencies']['database'] ?? '') === 'ok', 'readiness did not report the database as ok');
     echo "HTTP health probes passed\n";
+
+    // 0b. Only /api/v1 exists: unprefixed paths are not routes.
+    foreach ([['GET', '/health'], ['GET', '/ready'], ['GET', '/me'], ['POST', '/auth/sessions/password']] as [$method, $path]) {
+        $bare = rawRequest($method, $path, $method === 'POST' ? ['email' => 'x@example.test', 'password' => 'x'] : null);
+        expectStatus($bare, 404, "unprefixed {$method} {$path}");
+        check(($bare[1]['error']['code'] ?? '') === 'NOT_FOUND', "unprefixed {$method} {$path} did not return the NOT_FOUND envelope");
+    }
+    echo "HTTP unprefixed paths rejected\n";
 
     // 1. Actual password login, cookie authentication, CSRF and logout.
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $users[0][1], 'password' => 'wrong']), 401, 'wrong password');
