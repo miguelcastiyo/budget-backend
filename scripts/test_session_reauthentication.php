@@ -15,7 +15,9 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 
 require __DIR__ . '/../src/bootstrap.php';
 
-use App\Auth\AuthApplicationService;
+use App\Auth\InvitationRepository;
+use App\Auth\SessionIssuer;
+use App\Controllers\SessionController;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
@@ -23,7 +25,6 @@ use App\Auth\PasswordCredentialRepository;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
-use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
 
@@ -69,32 +70,32 @@ try {
         ':client_type' => 'web',
     ]);
 
-    $application = new AuthApplicationService(
+    $application = new SessionController(
         $pdo,
         new AuthService($pdo, $config),
         new GoogleTokenVerifier($config),
-        new Mailer($config),
-        $config,
         new AuditLogger($pdo),
         new AuthIdentityRepository($pdo),
-        new PasswordCredentialRepository($pdo)
+        new PasswordCredentialRepository($pdo),
+        new InvitationRepository($pdo),
+        new SessionIssuer($pdo, $config)
     );
 
     try {
-        $application->reauthenticateCurrentSession(requestFor($sessionToken, '', ['method' => 'password', 'password' => $password]));
+        $application->reauthenticate(requestFor($sessionToken, '', ['method' => 'password', 'password' => $password]));
         throw new RuntimeException('cookie reauthentication without CSRF was accepted');
     } catch (HttpException $e) {
         if ($e->status !== 403 || $e->errorCode !== 'FORBIDDEN') throw $e;
     }
 
     try {
-        $application->reauthenticateCurrentSession(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => 'wrong-password']));
+        $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => 'wrong-password']));
         throw new RuntimeException('wrong password was accepted');
     } catch (HttpException $e) {
         if ($e->status !== 401 || $e->errorCode !== 'UNAUTHENTICATED') throw $e;
     }
 
-    $response = $application->reauthenticateCurrentSession(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
+    $response = $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
     $body = json_decode($response->body, true);
     if ($response->status !== 200 || !is_array($body) || ($body['session']['session_id'] ?? '') === $sessionId) throw new RuntimeException('password reauthentication did not rotate the session');
     if (!isset($response->headers['Set-Cookie']) || !str_contains($response->headers['Set-Cookie'], 'sid=')) throw new RuntimeException('web reauthentication did not set a session cookie');
@@ -109,7 +110,7 @@ try {
     if (!is_array($newRow) || $newRow['device_id'] !== $deviceId || $newRow['client_type'] !== 'web' || $newRow['revoked_at'] !== null) throw new RuntimeException('replacement session did not preserve device/client state');
 
     try {
-        $application->reauthenticateCurrentSession(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
+        $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
         throw new RuntimeException('revoked session was accepted');
     } catch (HttpException $e) {
         if ($e->status !== 401 || $e->errorCode !== 'UNAUTHENTICATED') throw $e;
@@ -136,7 +137,7 @@ try {
         [],
         ['Authorization' => 'Session ' . $nativeToken, 'User-Agent' => 'reauth-native-contract-test']
     );
-    $nativeResponse = $application->reauthenticateCurrentSession($nativeRequest);
+    $nativeResponse = $application->reauthenticate($nativeRequest);
     $nativeBody = json_decode($nativeResponse->body, true);
     if ($nativeResponse->status !== 200 || !is_string($nativeBody['session']['session_token'] ?? null)) throw new RuntimeException('native reauthentication did not return a session token');
 
