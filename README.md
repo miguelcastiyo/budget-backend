@@ -8,8 +8,8 @@
 - [Privacy migration](docs/migration.md)
 - [Backend testing](docs/testing.md)
 - [Backend operations](docs/operations.md)
-- [API contract](../openapi.yaml)
-- [Human-readable API context](../api_v1.md)
+- [API contract](openapi.yaml) (source of truth)
+- [Human-readable API context](api_v1.md)
 
 Financial data is application data, not operational telemetry. Never log
 request/response bodies or financial field values; operational events must use
@@ -35,26 +35,8 @@ encrypted-record concerns:
 
 Financial product behavior—transactions, taxonomy, recurring items, budgets,
 funds, savings plans, closeouts, metrics, and CSV contents—is owned by the
-encrypted frontend authority. The former plaintext HTTP routes are no longer
-registered. Legacy tables and implementation remain temporarily for Phase 4
-retirement and explicitly isolated operator repair tooling; they are not part
-of the supported product API.
-
-## Funds notes
-
-- Funds are implemented as durable goals or envelopes backed by `fund_entries`, not a mutable balance field on `funds`.
-- A Fund is a container for intentionally saved money; a goal is optional and derived from `goal_amount`.
-- `fund_type` is a deprecated compatibility field. New clients can omit it, and `target_month` is only valid when `goal_amount` is present.
-- Transaction-linked fund contributions create or link a real `savings` transaction and keep the linked fund entry in sync on transaction update or delete.
-- Closeout fund allocations create fund entries without creating synthetic transactions.
-- Replacing closeout allocations or reopening a closeout voids the old closeout-linked fund entries so active fund balances stay correct.
-
-## Savings Plan notes
-
-- Savings Plans persist only monthly allocation intent in `monthly_savings_allocations`; they do not move money or mutate budgets, transactions, Funds, or closeouts.
-- Plan progress is derived from qualifying transaction-linked and closeout-linked Fund entries. Fund balances remain ledger-backed.
-- Closeout Fund allocations count toward Fund-plan progress but do not increase monthly Savings transaction totals.
-- A closed month is read-only for Savings Plan replacement; reopening the closeout makes it editable again.
+encrypted frontend authority. The former plaintext routes, services, and tables
+have been removed. All endpoints are served under `/api/v1`.
 
 ## Auth modes
 - Cookie session: `sid` cookie (`session_id.secret`)
@@ -182,14 +164,6 @@ RATE_LIMIT_PROFILE_CHANGE_MAX=30
 RATE_LIMIT_PROFILE_CHANGE_WINDOW_SECONDS=3600
 RATE_LIMIT_STORAGE_PATH=storage/rate-limit
 ```
-Configure CSV import guardrails:
-```bash
-CSV_IMPORT_MAX_BYTES=5242880
-CSV_IMPORT_MAX_ROWS=5000
-CSV_IMPORT_MAX_ERRORS=100
-```
-CSV import preview returns headers, sample rows, date profiles, and capped column value profiles without writing. Dry run and commit use explicit header mapping so users can map arbitrary CSV headers to Budget fields, apply one selected year to yearless dates with `date_strategy`, translate external category labels into fixed Budget categories with `category_strategy`, and map source tag values to existing or new user tags with `tag_strategy`. Debt payments should be imported as `needs` with the `Debt` tag. Spending-only bank CSVs can use `amount_strategy.blank_mapped_amount=skip`; skipped blank-amount rows are counted but do not create transactions, duplicates, or validation errors. Missing selected tags/cards are created only during commit; imported tags receive an inferred icon key. Rollback soft-deletes transactions for imports committed after per-row import-run tracking was added; tags/cards stay in place.
-
 3. Create local storage paths if missing:
 
 ```bash
@@ -231,24 +205,8 @@ curl http://localhost:8000/api/v1/ready
 ```
 
 ## Production monitoring
-- A scheduled production monitor lives at `.github/workflows/monitor-production.yml`.
-- It checks:
-  - direct backend liveness at `https://api-budget.miguelcastillo.info/api/v1/health`
-  - direct backend readiness at `https://api-budget.miguelcastillo.info/api/v1/ready`
-  - frontend proxy liveness at `https://budget.miguelcastillo.info/api/v1/health`
-  - frontend proxy readiness at `https://budget.miguelcastillo.info/api/v1/ready`
-  - Google sign-in reachability by expecting a fast `422` from `POST /api/v1/auth/sessions/google` with an empty JSON body
-- The check script is `scripts/check_production_health.sh`.
-- By default the workflow runs every 10 minutes and opens or closes a GitHub issue titled `Production health check failing`.
-- Override production URLs with GitHub Actions variables:
-  - `PROD_FRONTEND_URL`
-  - `PROD_BACKEND_URL`
-- Use the workspace runbook at `../docs/operations/production-health.md` to triage `curl 28` timeouts, frontend infinite loading, and Lightsail service failures before rebooting the instance when possible.
-- `/api/v1/health` is a lightweight liveness check and does not connect to MariaDB.
-- `/api/v1/ready` is a readiness check and returns `503` if MariaDB cannot be reached.
-- Backend 5xx exceptions are written as structured JSON logs with `event=server_error`, a stable `fingerprint`, and `request_id`.
-- API responses, including health/readiness responses, include `X-Request-ID`; use that value to find the matching structured log entry.
-- Set `ERROR_ALERT_WEBHOOK_URL` in production to alert on backend 5xx exceptions independently of scheduled health checks. Use `ERROR_ALERT_WEBHOOK_FORMAT=slack`, `discord`, or `json` to match the target webhook.
+Scheduled health checks, structured error logs, `X-Request-ID` tracing, and
+webhook alerts are described in [Backend operations](docs/operations.md#monitoring).
 
 ## Google auth
 Google endpoints now require a real Google ID token (`google_id_token`).
@@ -278,38 +236,21 @@ Multi-method mutation remains intentionally disabled until the next phase.
 - Auth, invitation, profile-change, email-change, and account-conversion endpoints are rate limited and return `429 RATE_LIMITED` when exceeded.
 - Password reset emails are generic for unknown emails to avoid account enumeration. Completed resets revoke existing sessions and are audit logged.
 - Audit logs are recorded for invite acceptance/creation, profile updates, email changes, and account conversion to Google sign-in. Historical API-key audit rows remain readable. Owner/admin sessions can read recent events with `GET /me/audit-logs`.
-- CSV imports are bounded by file size, row count, and returned row-error limits. Exports stream CSV rows and escape spreadsheet formula prefixes before writing cells.
 - Security headers are attached to API responses (`X-Content-Type-Options`, `X-Frame-Options`, CSP, etc.). HSTS is added on HTTPS requests.
 - Backend server errors use structured JSON logs and can send optional webhook alerts when `ERROR_ALERT_WEBHOOK_URL` is configured.
 - In local development with `MAIL_TRANSPORT=log`, check `storage/mail.log` for invite tokens and verification codes.
-- Tag payloads/responses include optional `icon_key` (`null` allowed) with an allow-list enforced by backend validation.
-- Context payloads/responses include an optional `icon_key` (`null` allowed) from the separately curated Context palette. A few semantically useful keys overlap with Tags, and name-based fallback is used when omitted.
-- Transaction payloads/responses include `is_split` (boolean, default `false`); list/export support `is_split=split|not_split`.
-- `GET /me/transactions` returns paginated rows plus `summary` aggregates for the full filtered result set so clients do not need to load every page for stats.
 - Google sign-in/accept stores Google `picture` claim into `users.avatar_url` when available, and returns `avatar_url` on auth + `/me` responses.
 - Auth and profile responses now include `user_preferences`; the current supported account-level preference is `appearance.theme` with `light`, `dark`, or `system`.
-- `GET /me/preferences` and `PATCH /me/preferences` are the dedicated account-preferences endpoints. The frontend dark mode toggle now persists through this API instead of browser-only storage.
-- `GET /me/settings-summary` returns the Settings landing-page summary in one request so the frontend does not load all transactions to calculate account stats.
-- Recurring expense rules are generated once per month into normal transaction rows (month-based generation, current/past months only), with billing date clamped for short months.
+- `PATCH /me/preferences` is the dedicated account-preferences endpoint. The frontend dark mode toggle persists through this API instead of browser-only storage.
 - API/model changes must update `openapi.yaml` in the same change set; `api_v1.md` is secondary human-readable backend context.
-- Contract/spec docs live in:
-  - `project_info.md`
-  - `api_v1.md`
-  - `openapi.yaml`
-- Production deployment steps for the frontend + backend stack live at `../docs/operations/deployment.md`.
+- Contract/spec docs live in `openapi.yaml` (source of truth) and `api_v1.md`.
+- Production deployment and rollback steps live in [Backend operations](docs/operations.md).
 
-### Critical HTTP tests
+### Tests
 
-The CI and deployment checks exercise password sessions and CSRF, vault setup,
-and encrypted-record isolation through a real HTTP server and a disposable MySQL
-database. To run them locally, create an empty MySQL database named
-`budget_backend_e2e_test`, load `schema.sql` into it, and run:
-
-```sh
-BACKEND_E2E_TEST=1 \
-DB_DSN='mysql:host=127.0.0.1;port=3306;dbname=budget_backend_e2e_test;charset=utf8mb4' \
-DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
+```bash
+php scripts/test_all.php
 ```
 
-The script creates test accounts and records in that database and does not remove
-them. Use a disposable database; never point it at application data.
+Database-backed and HTTP end-to-end tests, and the disposable databases they
+require, are described in [Backend testing](docs/testing.md).

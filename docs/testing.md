@@ -1,0 +1,86 @@
+# Backend testing
+
+## Test layers
+
+- Core PHP and domain regressions run through `scripts/test_all.php`.
+- The privacy parity harness executes the authoritative backend fixtures from
+  `tests/fixtures/privacy-parity` against a dedicated MariaDB test database.
+- Privacy boundary checks verify logging safety, state guards, Vault wrapper
+  behavior, encrypted-record persistence, batch atomicity, encrypted-by-default
+  setup, and the encrypted-only runtime boundary.
+- The client parity runner verifies 80/80 high-priority invariants across 24
+  logical groups and 25 scenarios; the corpus contains 83 invariant IDs in
+  total.
+- Browser tests cover Vault crypto, canonical AAD, encrypted-record tamper
+  and revision failures, encrypted-by-default setup, encrypted sync, and
+  transaction/Fund behavior after reload and relock.
+
+## Backend commands
+
+Run from `budget-backend/`. The suite needs no database:
+
+```bash
+php scripts/test_all.php
+```
+
+[`scripts/test_all.php`](../scripts/test_all.php) composes the core,
+contract, privacy-boundary, and parity-fixture scripts. Run one of those
+scripts directly when investigating a single boundary.
+
+### Database-backed scripts
+
+These scripts write to a real MariaDB/MySQL database and refuse to run unless
+`PRIVACY_PARITY_TEST=1` is set and `DB_DSN` names a database ending in
+`_privacy_parity_test`. Create an empty database with that suffix, load
+`schema.sql` into it, then run:
+
+```bash
+export PRIVACY_PARITY_TEST=1
+export DB_DSN='mysql:host=127.0.0.1;port=3306;dbname=budget_privacy_parity_test;charset=utf8mb4'
+export DB_USER='<test user>' DB_PASS='<test password>'
+
+php scripts/test_vault_foundations.php
+php scripts/test_vault_initialization_concurrency.php
+php scripts/test_encrypted_record_substrate.php
+php scripts/test_encrypted_record_batch.php
+php scripts/test_encrypted_by_default_lifecycle.php
+php scripts/test_session_reauthentication.php
+php scripts/check_privacy_parity_fixtures.php
+```
+
+### HTTP end-to-end tests
+
+`scripts/test_http_e2e.php` starts a real PHP server and exercises health
+probes, password sessions and CSRF, Vault setup, encrypted-record isolation,
+invitations, session maintenance, and password reset. CI and the deployment
+checks run it against a disposable database. Locally, create an empty database
+named `budget_backend_e2e_test`, load `schema.sql`, and run:
+
+```bash
+BACKEND_E2E_TEST=1 \
+DB_DSN='mysql:host=127.0.0.1;port=3306;dbname=budget_backend_e2e_test;charset=utf8mb4' \
+DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
+```
+
+The script creates accounts and records and does not remove them. Never point
+it at application data.
+
+## Browser commands
+
+Run from `budget-frontend/` with the parity database and local backend
+available:
+
+```bash
+npm run test:client-parity
+npm run test:vault-crypto
+npm run test:encrypted-records
+```
+
+The browser crypto tests must demonstrate successful round trips plus failure
+for altered AAD, IV, ciphertext, or record revision.
+
+## Test safety
+
+Use synthetic accounts only. Do not record passphrases, recovery secrets,
+Vault keys, decrypted financial canaries, request bodies, or ciphertext in
+test output or committed fixtures.
