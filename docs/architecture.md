@@ -6,8 +6,9 @@ The backend is a PHP application backed by MariaDB. `src/Core/App.php` wires
 authentication, request routing, controllers, domain services, repositories,
 audit logging, and monitoring. `public/index.php` is the HTTP entry point.
 
-The durable database schema is defined by [`schema.sql`](../schema.sql) and
-evolved by the SQL files in [`migrations/`](../migrations/). `openapi.yaml` is
+The durable database schema is defined by [`schema.sql`](../schema.sql), the
+baseline for new databases. Later changes go in [`migrations/`](../migrations/)
+and are applied by `scripts/migrate.php`. `openapi.yaml` is
 the API/model source of truth; [`api_v1.md`](../api_v1.md) provides supporting
 human-readable context.
 

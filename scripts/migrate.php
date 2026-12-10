@@ -81,8 +81,8 @@ function inspectMigrationState(PDO $pdo): array
 
     if (!$schemaExists) {
         $actionSummary = 'would apply schema.sql and mark all migrations applied.';
-    } elseif ($appliedMigrations === []) {
-        $actionSummary = 'would baseline existing schema by marking all migrations applied.';
+    } elseif (!$migrationsTableExists) {
+        $actionSummary = 'refusing: unversioned schema (no ' . MIGRATIONS_TABLE . ' table).';
     } elseif ($pendingMigrations !== []) {
         $actionSummary = 'would apply pending migrations in filename order.';
     } else {
@@ -156,31 +156,21 @@ function pendingMigrations(array $migrationFiles, array $appliedMigrations): arr
  */
 function applyMigrations(PDO $pdo, array $state): void
 {
-    ensureMigrationsTable($pdo);
-
-    // A pre-migration database may be baselined without replaying historical
-    // files. Ensure the encrypted-by-default lifecycle DDL is present before
-    // that baseline is recorded. If the lifecycle file is already recorded
-    // but the live column is stale, repair the schema rather than trusting the
-    // ledger alone.
-    $lifecycleMigration = '20260727_encrypted_by_default_account_lifecycle.sql';
-    $lifecycleRecorded = in_array($lifecycleMigration, $state['applied_migrations'], true);
-    $lifecyclePending = in_array(__DIR__ . '/../migrations/' . $lifecycleMigration, $state['pending_migrations'], true);
-    if ($state['schema_exists'] && ($state['applied_migrations'] === [] || ($lifecycleRecorded && !$lifecyclePending))) {
-        ensureEncryptedByDefaultLifecycle($pdo);
-    }
-
+    // schema.sql is the baseline: it already contains every migration file
+    // present at the time it is applied, so those files are recorded, not run.
     if (!$state['schema_exists']) {
         applySqlFile($pdo, __DIR__ . '/../schema.sql');
+        ensureMigrationsTable($pdo);
         markMigrationsApplied($pdo, $state['migration_files']);
         echo "Schema applied successfully.\n";
         exit(0);
     }
 
-    if ($state['applied_migrations'] === []) {
-        markMigrationsApplied($pdo, $state['migration_files']);
-        echo "Existing schema detected; baseline migrations recorded.\n";
-        exit(0);
+    // Baselining is decided by the ledger table existing, never by it being
+    // empty: an empty ledger is normal when no migration files existed yet.
+    if (!$state['migrations_table_exists']) {
+        fwrite(STDERR, 'Refusing to migrate: the schema exists but ' . MIGRATIONS_TABLE . " is missing, so it cannot be told which migrations it already has.\n");
+        exit(1);
     }
 
     if ($state['pending_migrations'] === []) {
@@ -196,22 +186,6 @@ function applyMigrations(PDO $pdo, array $state): void
 
     echo "All pending migrations applied successfully.\n";
     exit(0);
-}
-
-function ensureEncryptedByDefaultLifecycle(PDO $pdo): void
-{
-    $check = $pdo->prepare('SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = \'users\' AND COLUMN_NAME = \'financial_privacy_state\' LIMIT 1');
-    $check->execute();
-    $default = $check->fetchColumn();
-    if ($default === false) {
-        throw new RuntimeException('users.financial_privacy_state is missing; refusing to baseline the schema');
-    }
-    if (trim((string) $default, "'\"") === 'vault_setup_required') return;
-
-    $migration = file_get_contents(__DIR__ . '/../migrations/20260727_encrypted_by_default_account_lifecycle.sql');
-    if ($migration === false) throw new RuntimeException('Encrypted-by-default lifecycle migration could not be read');
-    $pdo->exec($migration);
-    echo "Repaired encrypted-by-default lifecycle schema.\n";
 }
 
 function ensureMigrationsTable(PDO $pdo): void
@@ -280,10 +254,6 @@ function applySqlFile(PDO $pdo, string $path): void
     try {
         $pdo->exec($sql);
     } catch (Throwable $e) {
-        if (basename($path) === '20260801_retire_plaintext_financial_schema.sql' && str_contains($e->getMessage(), 'phase4_schema_guard_failure')) {
-            fwrite(STDERR, "Phase 4 schema retirement refused: legacy or transition-state accounts still exist. A dry-run does not delete accounts; after reviewing its aggregate report, rerun the environment-safe pruning command with --confirm-delete, then retry this migration.\n");
-            exit(1);
-        }
         fwrite(STDERR, 'Migration failed for ' . basename($path) . ': ' . $e->getMessage() . PHP_EOL);
         exit(1);
     }

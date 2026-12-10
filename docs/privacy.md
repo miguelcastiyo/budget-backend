@@ -37,7 +37,7 @@ not written to logs or audit metadata.
 ## Recovery and operator limits
 
 Plaintext financial HTTP routes and the user migration workflow are retired.
-Historical migration SQL remains in `migrations/` for auditability; it is not
+Historical migration SQL remains in git history for auditability; it is not
 reachable through user routes. The legacy plaintext financial tables have been
 dropped from the live schema.
 

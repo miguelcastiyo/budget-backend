@@ -12,25 +12,17 @@ Multi-method mutations and Apple support remain intentionally unavailable.
 ## Deployment boundary
 
 Phase 4A removed legacy fallback/repair and dual-writing while the old columns
-were still present. Phase 4B is the destructive forward migration
-`20260815_retire_legacy_auth_representation.sql`.
+were still present. Phase 4B was the destructive forward migration
+`20260815_retire_legacy_auth_representation.sql`. It has been applied in
+production and squashed into `schema.sql`; the file remains in git history.
 
-Before Phase 4B: run authoritative verification, take the normal production
-snapshot, migrate, then rerun verification. After Phase 4B, do not deploy a
-pre-retirement backend against the database; recovery is a forward fix or a
-matching pre-migration snapshot restore.
+Do not deploy a pre-retirement backend against the database; recovery is a
+forward fix or a matching pre-migration snapshot restore. The verifier remains
+available as a read-only integrity check:
 
 ```bash
 php scripts/verify_auth_identity_retirement.php --user-id=YOUR_GOOGLE_USER_ID
-php scripts/migrate.php
-php scripts/verify_auth_identity_retirement.php --user-id=YOUR_GOOGLE_USER_ID
 ```
-
-The production deployment script performs that verifier automatically before
-and after the Phase 4 retirement migration when it is pending. Confirm the
-normal production snapshot immediately before deploying that destructive
-release; the deployment script cannot create or attest to an infrastructure
-snapshot itself.
 
 The verifier reports only counts and internal IDs/categories. It never emits
 password hashes, provider subjects, tokens, sessions secrets, Vault keys, or

@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 $root = dirname(__DIR__);
 $schema = file_get_contents($root . '/schema.sql');
-$migration = file_get_contents($root . '/migrations/20260801_retire_plaintext_financial_schema.sql');
-if ($schema === false || $migration === false) {
-    throw new RuntimeException('Phase 4 schema contract could not read schema or migration');
+$migrate = file_get_contents($root . '/scripts/migrate.php');
+if ($schema === false || $migrate === false) {
+    throw new RuntimeException('Phase 4 schema contract could not read schema.sql or migrate.php');
 }
 
 $required = [
@@ -40,9 +40,6 @@ foreach ($forbidden as $table) {
     if (preg_match('/^CREATE TABLE ' . preg_quote($table, '/') . '\b/m', $schema) === 1) {
         throw new RuntimeException("schema.sql reintroduces retired table: {$table}");
     }
-    if (!str_contains($migration, 'DROP TABLE IF EXISTS ' . $table . ';')) {
-        throw new RuntimeException("Phase 4 migration does not retire table: {$table}");
-    }
 }
 
 foreach (['encrypted_record_sync_state', 'encrypted_financial_records', 'encrypted_record_changes', 'audit_logs'] as $table) {
@@ -54,11 +51,17 @@ foreach (['encrypted_record_sync_state', 'encrypted_financial_records', 'encrypt
 if (!str_contains($schema, "financial_privacy_state IN ('vault_setup_required', 'encrypted')")) {
     throw new RuntimeException('schema.sql retains retired privacy states');
 }
-if (!str_contains($migration, "financial_privacy_state IN ('vault_setup_required', 'encrypted')")) {
-    throw new RuntimeException('Phase 4 migration does not enforce encrypted-only privacy states');
+// schema.sql is the only baseline. The runner must decide baselining from the
+// ledger table existing (an empty ledger is normal) and must not special-case
+// historical migration files, which were squashed into schema.sql.
+if (preg_match('/applied_migrations\'\]\s*===\s*\[\]/', $migrate) === 1) {
+    throw new RuntimeException('migrate.php baselines on an empty ledger; a new migration would be recorded without running');
 }
-if (!str_contains(file_get_contents($root . '/scripts/migrate.php') ?: '', 'dry-run does not delete accounts')) {
-    throw new RuntimeException('migration runner does not explain the Phase 4A prerequisite');
+if (!str_contains($migrate, "if (!\$state['migrations_table_exists'])")) {
+    throw new RuntimeException('migrate.php does not refuse an unversioned schema');
+}
+if (preg_match('/\b20\d{6}z?[_-][a-z0-9_]+\.sql/', $migrate) === 1) {
+    throw new RuntimeException('migrate.php special-cases a historical migration file');
 }
 
-echo "Phase 4 schema contract passed: current schema has " . count($actual) . " tables and all retired financial tables are forward-dropped\n";
+echo "Phase 4 schema contract passed: current schema has " . count($actual) . " tables and no retired financial tables\n";

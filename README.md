@@ -229,7 +229,8 @@ Multi-method mutation remains intentionally disabled until the next phase.
 
 ## Notes
 - The schema and migrations use `utf8mb4_unicode_ci` so they work cleanly on MariaDB as well as MySQL-compatible setups.
-- `scripts/migrate.php` is safe for repeat runs. On an empty database it applies `schema.sql`; on an existing database it baselines migration history and only applies new migration files after that.
+- `scripts/migrate.php` is safe for repeat runs. On an empty database it applies `schema.sql` (the baseline) and records any migration files as applied; on an existing database it applies new `migrations/*.sql` files in filename order. It refuses a database that has tables but no `schema_migrations` ledger.
+- The pre-baseline migration history (49 files, 2026-03 to 2026-08) was squashed into `schema.sql`; the original files remain in git history.
 - Tokens/codes are not returned in API responses.
 - Session create/sign-in responses include `session.csrf_token` for cookie-session CSRF protection.
 - Session cookie is always `HttpOnly` + `SameSite=Lax`; `Secure` is enabled when `SESSION_COOKIE_SECURE=true` (or auto-enabled in production when unset).

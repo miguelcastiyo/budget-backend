@@ -14,7 +14,6 @@ $app = $read('src/Core/App.php');
 $schema = $read('schema.sql');
 $openapi = $read('openapi.yaml');
 $env = $read('.env.example');
-$migration = $read('migrations/20260802_remove_master_api_keys.sql');
 
 foreach (['X-API-Key', 'master_api_keys', 'authenticateApiKey', 'api-key:'] as $marker) {
     if (str_contains($auth, $marker)) throw new RuntimeException("runtime auth still contains {$marker}");
@@ -33,9 +32,6 @@ foreach (['MASTER_API_KEY', 'RATE_LIMIT_API_KEY'] as $marker) {
 }
 if (!str_contains($schema, "ENUM('session', 'api_key', 'system')")) {
     throw new RuntimeException('canonical audit schema no longer accepts historical api_key values');
-}
-if (trim($migration) !== "-- Retire master API-key credentials after runtime support has been removed.\n-- Historical audit rows remain in audit_logs, including actor_auth_type=api_key.\nDROP TABLE IF EXISTS master_api_keys;") {
-    throw new RuntimeException('retirement migration does not match the narrow table-drop contract');
 }
 
 echo "Master API-key retirement contract passed\n";

@@ -4,7 +4,7 @@ The plaintext-to-encrypted account migration workflow is retired. It is not a
 supported user flow, has no public endpoints, and is not constructed by the
 runtime application.
 
-Historical migration SQL remains in `migrations/` for auditability and
+Historical migration SQL remains in git history for auditability and
 deployment-history review. Supported accounts use only:
 
 ```text
