@@ -673,20 +673,19 @@ SQL;
             }
         }
 
-        $sessionQuery = $this->pdo->prepare('SELECT session_id FROM user_sessions WHERE session_id = :session_id AND revoked_at IS NULL LIMIT 1');
-        $sessionQuery->execute([':session_id' => $ctx->sessionId]);
-        $currentSession = $sessionQuery->fetch();
-        if (!is_array($currentSession)) {
-            throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
-        }
-
         $this->pdo->beginTransaction();
         try {
-            $refresh = $this->pdo->prepare('UPDATE user_sessions SET last_authenticated_at = UTC_TIMESTAMP() WHERE session_id = :session_id AND revoked_at IS NULL');
-            $refresh->execute([':session_id' => $ctx->sessionId]);
-            if ($refresh->rowCount() !== 1) {
+            // Lock the live session row, then refresh it. Don't check the UPDATE's
+            // rowCount: MySQL reports 0 affected rows when last_authenticated_at
+            // already holds the current second (e.g. reauth right after sign-in).
+            $sessionQuery = $this->pdo->prepare('SELECT session_id FROM user_sessions WHERE session_id = :session_id AND revoked_at IS NULL LIMIT 1 FOR UPDATE');
+            $sessionQuery->execute([':session_id' => $ctx->sessionId]);
+            if (!is_array($sessionQuery->fetch())) {
                 throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
             }
+
+            $refresh = $this->pdo->prepare('UPDATE user_sessions SET last_authenticated_at = UTC_TIMESTAMP() WHERE session_id = :session_id');
+            $refresh->execute([':session_id' => $ctx->sessionId]);
             $this->audit->record(
                 $request,
                 $ctx->userId(),

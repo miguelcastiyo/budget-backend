@@ -18,6 +18,8 @@ putenv('APP_ENV=local');
 putenv('APP_DEBUG=true');
 putenv('SESSION_COOKIE_SECURE=false');
 putenv('ERROR_ALERT_WEBHOOK_URL=');
+putenv('MAIL_TRANSPORT=log');
+putenv('MAIL_LOG_PATH=' . $tmp . '/mail.log');
 $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 if (!$socket) throw new RuntimeException("Cannot reserve HTTP port: {$error}");
 $address = stream_socket_get_name($socket, false);
@@ -50,6 +52,15 @@ function expectStatus(array $response, int $status, string $context): void {
     check($response[0] === $status, $context . ': expected HTTP ' . $status . ', got ' . $response[0] . ' ' . json_encode($response[1]));
 }
 function b64url(string $value): string { return rtrim(strtr(base64_encode($value), '+/', '-_'), '='); }
+function mailedToken(string $to, string $pattern): string {
+    global $tmp;
+    $lines = is_file($tmp . '/mail.log') ? file($tmp . '/mail.log', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
+    foreach (array_reverse($lines ?: []) as $line) {
+        $entry = json_decode($line, true);
+        if (is_array($entry) && ($entry['to'] ?? '') === $to && preg_match($pattern, (string) ($entry['text'] ?? ''), $m) === 1) return rawurldecode($m[1]);
+    }
+    throw new RuntimeException('No mailed token found for ' . $to);
+}
 
 try {
     $ready = false;
@@ -119,6 +130,87 @@ try {
     expectStatus(request('DELETE', '/auth/sessions/current', null, $cookie, $csrf), 204, 'logout');
     expectStatus(request('GET', '/me/vault', null, $cookie), 401, 'revoked session');
     echo "HTTP encrypted records and account isolation passed\n";
+
+    // 4. Invitation lifecycle: create, preview, accept with password, list, revoke.
+    $ownerEmail = 'inviter-' . $suffix . '@example.test';
+    $pdo->prepare("INSERT INTO users (email, display_name, email_verified, role, is_active) VALUES (?, 'E2E Owner', 1, 'owner', 1)")->execute([$ownerEmail]);
+    $ownerId = (int) $pdo->lastInsertId();
+    $pdo->prepare('INSERT INTO password_credentials (user_id, password_hash) VALUES (?, ?)')->execute([$ownerId, password_hash($password, PASSWORD_DEFAULT)]);
+    $owner = request('POST', '/auth/sessions/password', ['email' => $ownerEmail, 'password' => $password]);
+    expectStatus($owner, 200, 'owner login');
+    $ownerCookie = $owner[2]; $ownerCsrf = $owner[1]['session']['csrf_token'] ?? '';
+    $invite = static fn (string $email): array => request('POST', '/auth/invitations', [
+        'invitee_name' => 'E2E Invitee', 'email' => $email, 'role' => 'member',
+        'expires_at' => gmdate('c', time() + 86400), 'email_subject' => 'Join Budget', 'email_body' => 'You are invited.',
+    ], $ownerCookie, $ownerCsrf);
+    expectStatus(request('POST', '/auth/invitations', ['email' => 'x@example.test'], $ownerCookie, $ownerCsrf), 422, 'invalid invitation');
+    $inviteeEmail = 'invitee-' . $suffix . '@example.test';
+    $created = $invite($inviteeEmail);
+    expectStatus($created, 201, 'invitation creation');
+    check(($created[1]['status'] ?? '') === 'pending' && ($created[1]['email'] ?? '') === $inviteeEmail, 'unexpected invitation body');
+    $inviteToken = mailedToken($inviteeEmail, '#/invite/([^\s]+)#');
+    expectStatus(request('GET', '/auth/invitations/preview?invite_token=nope'), 404, 'unknown invitation preview');
+    $preview = request('GET', '/auth/invitations/preview?invite_token=' . rawurlencode($inviteToken));
+    expectStatus($preview, 200, 'invitation preview');
+    check(($preview[1]['email'] ?? '') === $inviteeEmail && ($preview[1]['invite_id'] ?? '') === ($created[1]['invite_id'] ?? '-'), 'preview does not match invitation');
+    $shortPassword = request('POST', '/auth/invitations/accept-password', ['invite_token' => $inviteToken, 'display_name' => 'Invitee', 'password' => 'short']);
+    expectStatus($shortPassword, 422, 'invitation short password');
+    check(($shortPassword[1]['error']['details'][0]['field'] ?? '') === 'password', 'short password error lacks field detail');
+    $inviteePassword = 'invitee-password-' . $suffix;
+    $accepted = request('POST', '/auth/invitations/accept-password', ['invite_token' => $inviteToken, 'display_name' => 'Invitee', 'password' => $inviteePassword, 'client_type' => 'web']);
+    expectStatus($accepted, 201, 'invitation acceptance');
+    check($accepted[2] !== '' && ($accepted[1]['session']['csrf_token'] ?? '') !== '', 'acceptance did not start a session');
+    check(($accepted[1]['user']['email'] ?? '') === $inviteeEmail && ($accepted[1]['user']['onboarding_complete'] ?? null) === true, 'unexpected accepted user');
+    expectStatus(request('POST', '/auth/invitations/accept-password', ['invite_token' => $inviteToken, 'display_name' => 'Invitee', 'password' => $inviteePassword]), 404, 'invitation reuse');
+    $listed = request('GET', '/auth/invitations', null, $ownerCookie);
+    expectStatus($listed, 200, 'invitation list');
+    $listedInvite = array_values(array_filter($listed[1]['items'] ?? [], static fn (array $item): bool => $item['email'] === $inviteeEmail))[0] ?? [];
+    check(($listedInvite['status'] ?? '') === 'accepted' && ($listedInvite['accepted_user_name'] ?? '') === 'Invitee', 'accepted invitation not listed as accepted');
+    expectStatus(request('GET', '/auth/invitations', null, $accepted[2]), 403, 'member cannot list invitations');
+    $revokedEmail = 'revoked-' . $suffix . '@example.test';
+    $toRevoke = $invite($revokedEmail);
+    expectStatus($toRevoke, 201, 'second invitation');
+    $revokedToken = mailedToken($revokedEmail, '#/invite/([^\s]+)#');
+    expectStatus(request('DELETE', '/auth/invitations/' . $toRevoke[1]['invite_id'], null, $ownerCookie, $ownerCsrf), 204, 'invitation revoke');
+    expectStatus(request('DELETE', '/auth/invitations/' . $toRevoke[1]['invite_id'], null, $ownerCookie, $ownerCsrf), 404, 'repeat revoke');
+    expectStatus(request('GET', '/auth/invitations/preview?invite_token=' . rawurlencode($revokedToken)), 404, 'revoked invitation preview');
+    echo "HTTP invitation lifecycle passed\n";
+
+    // 5. Session maintenance: CSRF refresh and reauthentication.
+    $inviteeCookie = $accepted[2]; $inviteeCsrf = $accepted[1]['session']['csrf_token'];
+    $refreshed = request('GET', '/auth/sessions/current', null, $inviteeCookie);
+    expectStatus($refreshed, 200, 'CSRF refresh');
+    $newCsrf = $refreshed[1]['csrf_token'] ?? '';
+    check($newCsrf !== '' && $newCsrf !== $inviteeCsrf, 'CSRF token was not rotated');
+    expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $inviteeCsrf), 403, 'stale CSRF after refresh');
+    expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => 'wrong-password'], $inviteeCookie, $newCsrf), 401, 'reauth wrong password');
+    expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'google', 'google_id_token' => 'x'], $inviteeCookie, $newCsrf), 422, 'reauth method not on account');
+    $reauth = request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $newCsrf);
+    expectStatus($reauth, 200, 'reauth');
+    check(($reauth[1]['status'] ?? '') === 'reauthenticated', 'unexpected reauth body');
+    // Regression: reauth in the same second as the previous one must not report an invalid session.
+    for ($i = 1; $i <= 5; $i++) {
+        expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $newCsrf), 200, "back-to-back reauth #{$i}");
+    }
+    expectStatus(request('GET', '/auth/sessions/current'), 401, 'anonymous CSRF refresh');
+    echo "HTTP session maintenance passed\n";
+
+    // 6. Password reset: request, confirm, old password stops working.
+    expectStatus(request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']), 202, 'reset for unknown email');
+    $resetRequested = request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]);
+    expectStatus($resetRequested, 202, 'reset request');
+    check(($resetRequested[1]['status'] ?? '') === 'accepted', 'unexpected reset request body');
+    $resetToken = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => 'nope', 'password' => 'new-password-123']), 422, 'unknown reset token');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => str_repeat('a', 73)]), 422, 'over-length reset password');
+    $resetPassword = 'reset-password-' . $suffix;
+    $confirmed = request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]);
+    expectStatus($confirmed, 200, 'reset confirm');
+    check(($confirmed[1]['status'] ?? '') === 'completed', 'unexpected reset confirm body');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]), 422, 'reset token reuse');
+    expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $inviteePassword]), 401, 'old password after reset');
+    expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]), 200, 'new password after reset');
+    echo "HTTP password reset passed\n";
 } finally {
     proc_terminate($process);
     proc_close($process);
@@ -126,5 +218,6 @@ try {
     foreach (glob($tmp . '/rate-limit/*') ?: [] as $file) unlink($file);
     if (is_dir($tmp . '/rate-limit')) rmdir($tmp . '/rate-limit');
     if (is_file($tmp . '/server.log')) unlink($tmp . '/server.log');
+    if (is_file($tmp . '/mail.log')) unlink($tmp . '/mail.log');
     rmdir($tmp);
 }
