@@ -1,2 +1,0 @@
--- Compatibility marker. The substrate depends on user_financial_vaults and
--- is created by the follow-up migration after that table exists.

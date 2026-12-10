@@ -1,3 +1,0 @@
--- Kept as a migration marker for databases that may already have recorded
--- this filename. The table is created by the follow-up migration after
--- encrypted_financial_records exists.

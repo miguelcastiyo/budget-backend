@@ -1,3 +1,0 @@
-ALTER TABLE users
-  ADD COLUMN IF NOT EXISTS financial_privacy_state VARCHAR(32) NULL,
-  ADD COLUMN IF NOT EXISTS financial_revision BIGINT UNSIGNED NULL;
