@@ -250,6 +250,38 @@ $withEnv(['DB_DSN' => 'mysql:host=127.0.0.1;port=1;dbname=unreachable', 'DB_CONN
 });
 ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
 
+// Startup failure: if the app can't be built (database down), answer with the JSON 500 envelope,
+// shared headers and one log line, and never call the alert webhook.
+$webhookListener = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+$assert($webhookListener !== false, 'could not open webhook listener');
+$webhookUrl = 'http://' . stream_socket_get_name($webhookListener, false) . '/alert';
+$startupLog = sys_get_temp_dir() . '/budget-startup-log-' . bin2hex(random_bytes(6));
+$previousErrorLog = ini_set('error_log', $startupLog);
+$serve = static fn (string $path, string $requestId): Response => App::serve(new Request('GET', $path, '', [], [], [], [], ['X-Request-ID' => $requestId]));
+$unreachableDb = ['DB_DSN' => 'mysql:host=127.0.0.1;port=1;dbname=unreachable', 'DB_CONNECT_TIMEOUT_SECONDS' => '1', 'TRUSTED_PROXY_SECRET' => '', 'ERROR_ALERT_WEBHOOK_URL' => $webhookUrl];
+$expectedErrorBody = ['error' => ['code' => 'INTERNAL_ERROR', 'message' => 'Internal server error', 'details' => []]];
+
+$withEnv($unreachableDb + ['APP_ENV' => 'production', 'APP_DEBUG' => 'true'], static function () use ($assert, $serve, $expectedErrorBody, $expectedSecurityHeaders): void {
+    $failed = $serve('/me', 'trace-startup-prod');
+    $assert($failed->status === 500, 'startup failure returns 500, got ' . $failed->status);
+    $assert(json_decode($failed->body, true) === $expectedErrorBody, 'production startup failure returns the plain error envelope: ' . $failed->body);
+    $assert(($failed->headers['Content-Type'] ?? null) === 'application/json', 'startup failure is JSON');
+    $assert(array_intersect_assoc($expectedSecurityHeaders, $failed->headers) === $expectedSecurityHeaders, 'startup failure carries the shared security headers');
+    $assert(($failed->headers['X-Request-ID'] ?? null) === 'trace-startup-prod', 'startup failure echoes the request ID');
+    $assert($serve('/api/v1/health', 'trace-startup-live')->status === 200, 'liveness still answers while the app cannot start');
+});
+$withEnv($unreachableDb + ['APP_ENV' => 'local', 'APP_DEBUG' => 'true'], static function () use ($assert, $serve): void {
+    $body = json_decode($serve('/me', 'trace-startup-debug')->body, true);
+    $assert(($body['error']['debug']['type'] ?? null) === 'PDOException', 'local debug mode names the exception type');
+});
+
+ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
+$logLines = array_values(array_filter(file($startupLog, FILE_IGNORE_NEW_LINES) ?: [], static fn (string $line): bool => str_contains($line, 'trace-startup-prod')));
+@unlink($startupLog);
+$assert(count($logLines) === 1 && str_contains($logLines[0], 'server_error') && str_contains($logLines[0], '/me') && str_contains($logLines[0], '500'), 'startup failure is logged once with request ID, route and status: ' . json_encode($logLines));
+$assert(@stream_socket_accept($webhookListener, 0) === false, 'startup failure must not call the alert webhook');
+fclose($webhookListener);
+
 $previousRemoteAddr === null ? (function () { unset($_SERVER['REMOTE_ADDR']); })() : $_SERVER['REMOTE_ADDR'] = $previousRemoteAddr;
 if ($previousHttps !== null) $_SERVER['HTTPS'] = $previousHttps;
 

@@ -91,6 +91,26 @@ final class App
         return (new SecurityHeaders(new RequestOrigin($config)))->apply($request, $response);
     }
 
+    /**
+     * Entry point for every HTTP request: health probes first, then the app.
+     * Only building the app is guarded here; handle() catches its own errors.
+     */
+    public static function serve(Request $request): Response
+    {
+        $probe = self::probe($request);
+        if ($probe !== null) {
+            return $probe;
+        }
+
+        try {
+            $app = self::create();
+        } catch (Throwable $e) {
+            return self::startupFailure($request, $e);
+        }
+
+        return $app->handle($request);
+    }
+
     public static function create(): self
     {
         $root = dirname(__DIR__, 2);
@@ -204,22 +224,8 @@ final class App
                 ],
             ], $e->status);
         } catch (Throwable $e) {
-            $body = [
-                'error' => [
-                    'code' => 'INTERNAL_ERROR',
-                    'message' => 'Internal server error',
-                    'details' => [],
-                ],
-            ];
-
-            if ($this->debugModeEnabled()) {
-                $body['error']['debug'] = [
-                    'type' => $e::class,
-                ];
-            }
-
             $this->errorReporter->reportException($request, $e, 500, $requestId);
-            $response = Response::json($body, 500);
+            $response = self::internalErrorResponse($e, $this->config);
         }
 
         return $this->securityHeaders->apply($request, $response);
@@ -376,13 +382,57 @@ final class App
         return $this->requestOrigin->clientIp($request);
     }
 
-    private function debugModeEnabled(): bool
+    private static function debugModeEnabled(Config $config): bool
     {
-        $env = strtolower(trim((string) $this->config->get('APP_ENV', 'local')));
+        $env = strtolower(trim((string) $config->get('APP_ENV', 'local')));
         if ($env === 'production') {
             return false;
         }
 
-        return $this->config->getBool('APP_DEBUG', false);
+        return $config->getBool('APP_DEBUG', false);
+    }
+
+    /** The generic 500 envelope for unexpected failures; never exposes details in production. */
+    private static function internalErrorResponse(Throwable $e, Config $config): Response
+    {
+        $body = [
+            'error' => [
+                'code' => 'INTERNAL_ERROR',
+                'message' => 'Internal server error',
+                'details' => [],
+            ],
+        ];
+
+        if (self::debugModeEnabled($config)) {
+            $body['error']['debug'] = [
+                'type' => $e::class,
+            ];
+        }
+
+        return Response::json($body, 500);
+    }
+
+    /**
+     * The app could not be built (most often: the database is unreachable).
+     * Answer with the same JSON 500 as handle() and log it, but send no webhook:
+     * during an outage every request lands here, and the /ready monitor alerts once.
+     */
+    private static function startupFailure(Request $request, Throwable $e): Response
+    {
+        try {
+            $config = Config::load(dirname(__DIR__, 2));
+            (new ErrorReporter($config, new StructuredLogger($config)))->logException($request, $e, 500, $request->id());
+
+            return (new SecurityHeaders(new RequestOrigin($config)))->apply($request, self::internalErrorResponse($e, $config));
+        } catch (Throwable) {
+            // Last resort with no dependencies: still JSON, never PHP's error page.
+            return Response::json([
+                'error' => [
+                    'code' => 'INTERNAL_ERROR',
+                    'message' => 'Internal server error',
+                    'details' => [],
+                ],
+            ], 500);
+        }
     }
 }

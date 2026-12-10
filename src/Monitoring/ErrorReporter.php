@@ -16,7 +16,21 @@ final class ErrorReporter
     ) {
     }
 
+    /** Logs the failure and sends the optional webhook alert. */
     public function reportException(Request $request, Throwable $exception, int $status, string $requestId): void
+    {
+        $fingerprint = $this->logException($request, $exception, $status, $requestId);
+        $this->sendAlert($request, $exception, $status, $requestId, $fingerprint);
+    }
+
+    /**
+     * Writes the structured server_error log line only. Used where a webhook per
+     * request would flood alerts, e.g. every request failing while the database
+     * is down (the /ready monitor alerts on that once).
+     *
+     * @return string the error fingerprint
+     */
+    public function logException(Request $request, Throwable $exception, int $status, string $requestId): string
     {
         $fingerprint = $this->fingerprint($request, $exception, $status);
         $context = [
@@ -37,7 +51,7 @@ final class ErrorReporter
             $context
         );
 
-        $this->sendAlert($request, $exception, $status, $requestId, $fingerprint);
+        return $fingerprint;
     }
 
     private function fingerprint(Request $request, Throwable $exception, int $status): string
