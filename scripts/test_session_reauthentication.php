@@ -95,20 +95,41 @@ try {
         if ($e->status !== 401 || $e->errorCode !== 'UNAUTHENTICATED') throw $e;
     }
 
+    try {
+        $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'google', 'google_id_token' => 'unused']));
+        throw new RuntimeException('reauthentication with a method the account does not have was accepted');
+    } catch (HttpException $e) {
+        if ($e->status !== 422 || $e->errorCode !== 'VALIDATION_ERROR') throw $e;
+    }
+
+    // Reauthentication re-verifies the user on the existing session: it does not
+    // rotate the session or set a cookie, it records last_authenticated_at.
+    $backdated = '2000-01-01 00:00:00';
+    $backdate = $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = :backdated WHERE session_id = :session_id');
+    $backdate->execute([':backdated' => $backdated, ':session_id' => $sessionId]);
+    $sessionState = $pdo->prepare('SELECT last_authenticated_at, revoked_at FROM user_sessions WHERE session_id = :session_id');
+
     $response = $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
-    $body = json_decode($response->body, true);
-    if ($response->status !== 200 || !is_array($body) || ($body['session']['session_id'] ?? '') === $sessionId) throw new RuntimeException('password reauthentication did not rotate the session');
-    if (!isset($response->headers['Set-Cookie']) || !str_contains($response->headers['Set-Cookie'], 'sid=')) throw new RuntimeException('web reauthentication did not set a session cookie');
+    if ($response->status !== 200 || json_decode($response->body, true) !== ['status' => 'reauthenticated']) throw new RuntimeException('password reauthentication returned an unexpected response');
+    if (isset($response->headers['Set-Cookie'])) throw new RuntimeException('reauthentication must not replace the session cookie');
 
-    $newSessionId = (string) $body['session']['session_id'];
-    $old = $pdo->prepare('SELECT revoked_at FROM user_sessions WHERE session_id = :session_id');
-    $old->execute([':session_id' => $sessionId]);
-    if (($old->fetch()['revoked_at'] ?? null) === null) throw new RuntimeException('old session was not revoked');
-    $new = $pdo->prepare('SELECT device_id, client_type, revoked_at FROM user_sessions WHERE session_id = :session_id');
-    $new->execute([':session_id' => $newSessionId]);
-    $newRow = $new->fetch();
-    if (!is_array($newRow) || $newRow['device_id'] !== $deviceId || $newRow['client_type'] !== 'web' || $newRow['revoked_at'] !== null) throw new RuntimeException('replacement session did not preserve device/client state');
+    $sessionState->execute([':session_id' => $sessionId]);
+    $state = $sessionState->fetch();
+    if (!is_array($state) || in_array($state['last_authenticated_at'], [null, $backdated], true) || $state['revoked_at'] !== null) throw new RuntimeException('reauthentication did not refresh last_authenticated_at on the live session');
 
+    $audit = $pdo->prepare("SELECT metadata FROM audit_logs WHERE actor_user_id = :user_id AND action = 'session.reauthenticated' AND target_type = 'session' AND target_id = :session_id");
+    $audit->execute([':user_id' => $userId, ':session_id' => $sessionId]);
+    $auditRow = $audit->fetch();
+    if (!is_array($auditRow) || (json_decode((string) $auditRow['metadata'], true)['method'] ?? null) !== 'password') throw new RuntimeException('reauthentication was not audited with its method');
+
+    // Regression: reauthenticating again within the same second must still succeed.
+    // Six back-to-back calls (each well under a second) always include a same-second pair.
+    for ($i = 1; $i <= 6; $i++) {
+        $again = $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
+        if ($again->status !== 200) throw new RuntimeException("back-to-back reauthentication #{$i} failed");
+    }
+
+    $pdo->prepare('UPDATE user_sessions SET revoked_at = UTC_TIMESTAMP() WHERE session_id = :session_id')->execute([':session_id' => $sessionId]);
     try {
         $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
         throw new RuntimeException('revoked session was accepted');
@@ -137,9 +158,12 @@ try {
         [],
         ['Authorization' => 'Session ' . $nativeToken, 'User-Agent' => 'reauth-native-contract-test']
     );
+    $backdate->execute([':backdated' => $backdated, ':session_id' => $nativeSessionId]);
     $nativeResponse = $application->reauthenticate($nativeRequest);
-    $nativeBody = json_decode($nativeResponse->body, true);
-    if ($nativeResponse->status !== 200 || !is_string($nativeBody['session']['session_token'] ?? null)) throw new RuntimeException('native reauthentication did not return a session token');
+    if ($nativeResponse->status !== 200 || json_decode($nativeResponse->body, true) !== ['status' => 'reauthenticated']) throw new RuntimeException('native reauthentication returned an unexpected response');
+    $sessionState->execute([':session_id' => $nativeSessionId]);
+    $nativeState = $sessionState->fetch();
+    if (!is_array($nativeState) || in_array($nativeState['last_authenticated_at'], [null, $backdated], true) || $nativeState['revoked_at'] !== null) throw new RuntimeException('native reauthentication did not refresh its session');
 
     echo "Session reauthentication contract tests passed\n";
 } finally {
