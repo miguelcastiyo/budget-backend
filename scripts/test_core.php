@@ -3,12 +3,14 @@
 declare(strict_types=1);
 
 use App\Auth\PasswordPolicy;
+use App\Core\App;
 use App\Core\Config;
 use App\Http\RequestOrigin;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Http\Response;
 use App\Http\Router;
+use App\Http\SecurityHeaders;
 use App\Security\RateLimiter;
 use App\Support\ContextIconKeys;
 use App\Support\Str;
@@ -194,6 +196,59 @@ $withEnv(['TRUSTED_PROXY_SECRET' => $proxySecret, 'RATE_LIMIT_STORAGE_PATH' => $
 });
 array_map('unlink', glob($rateLimitDir . '/*.json') ?: []);
 @rmdir($rateLimitDir);
+
+// Request IDs: one rule for logs, error reports and the X-Request-ID header.
+$withRequestId = static fn (?string $id): Request => new Request('GET', '/me', '', [], [], [], [], $id === null ? [] : ['X-Request-ID' => $id]);
+$assert($withRequestId('trace-1234.abc:XYZ_9')->id() === 'trace-1234.abc:XYZ_9', 'valid incoming request ID is echoed');
+foreach ([null, '', 'short', str_repeat('a', 129), 'has space here', "inject\r\nX: y"] as $invalidId) {
+    $assert(preg_match('/^req_[a-f0-9]{24}$/', $withRequestId($invalidId)->id()) === 1, 'invalid incoming request ID is replaced: ' . json_encode($invalidId));
+}
+$stableRequest = $withRequestId(null);
+$assert($stableRequest->id() === $stableRequest->id(), 'request ID is stable for a request');
+
+// Security headers: the single definition used by API responses and health probes.
+$expectedSecurityHeaders = [
+    'X-Content-Type-Options' => 'nosniff',
+    'X-Frame-Options' => 'DENY',
+    'Referrer-Policy' => 'no-referrer',
+    'Permissions-Policy' => 'camera=(), microphone=(), geolocation=()',
+    'Cross-Origin-Resource-Policy' => 'same-origin',
+    'Content-Security-Policy' => "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+];
+$hstsValue = 'max-age=31536000; includeSubDomains';
+$withEnv(['TRUSTED_PROXY_SECRET' => ''], static function (Config $config) use ($assert, $withRequestId, $expectedSecurityHeaders, $hstsValue): void {
+    $headers = new SecurityHeaders(new RequestOrigin($config));
+    $request = $withRequestId('trace-headers-1');
+    unset($_SERVER['HTTPS']);
+    $plain = $headers->apply($request, Response::json(['ok' => true]))->headers;
+    $assert($plain === ['Content-Type' => 'application/json'] + $expectedSecurityHeaders + ['X-Request-ID' => 'trace-headers-1'], 'security headers match the expected set over HTTP');
+    $_SERVER['HTTPS'] = 'on';
+    $secure = $headers->apply($request, Response::json(['ok' => true]))->headers;
+    unset($_SERVER['HTTPS']);
+    $assert(($secure['Strict-Transport-Security'] ?? null) === $hstsValue, 'HSTS is added over HTTPS');
+});
+
+// Health probes: answered before the app is built; /health never opens a database connection.
+$probe = static fn (string $method, string $path): ?Response => App::probe(new Request($method, $path, '', [], [], [], [], ['X-Request-ID' => 'trace-probe-1']));
+$previousErrorLog = ini_set('error_log', '/dev/null');
+$withEnv(['DB_DSN' => 'mysql:host=127.0.0.1;port=1;dbname=unreachable', 'DB_CONNECT_TIMEOUT_SECONDS' => '1', 'TRUSTED_PROXY_SECRET' => ''], static function () use ($assert, $probe, $expectedSecurityHeaders): void {
+    foreach ([['POST', '/health'], ['GET', '/me'], ['GET', '/healthz'], ['GET', '/api/v1/healthz'], ['HEAD', '/ready']] as [$method, $path]) {
+        $assert($probe($method, $path) === null, "probe ignores {$method} {$path}");
+    }
+    foreach (['/health', '/api/v1/health'] as $path) {
+        $live = $probe('GET', $path);
+        $body = json_decode((string) $live?->body, true);
+        $assert($live !== null && $live->status === 200 && ($body['ok'] ?? null) === true && ($body['check'] ?? null) === 'health', "{$path} is alive even with the database unreachable");
+        $assert(array_intersect_assoc($expectedSecurityHeaders, $live->headers) === $expectedSecurityHeaders && ($live->headers['X-Request-ID'] ?? null) === 'trace-probe-1', "{$path} carries the shared security headers");
+    }
+    foreach (['/ready', '/api/v1/ready'] as $path) {
+        $ready = $probe('GET', $path);
+        $body = json_decode((string) $ready?->body, true);
+        $assert($ready !== null && $ready->status === 503 && ($body['ok'] ?? null) === false && ($body['dependencies']['database'] ?? null) === 'error', "{$path} reports an unreachable database as 503");
+        $assert(array_intersect_assoc($expectedSecurityHeaders, $ready->headers) === $expectedSecurityHeaders, "{$path} failure carries the shared security headers");
+    }
+});
+ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
 
 $previousRemoteAddr === null ? (function () { unset($_SERVER['REMOTE_ADDR']); })() : $_SERVER['REMOTE_ADDR'] = $previousRemoteAddr;
 if ($previousHttps !== null) $_SERVER['HTTPS'] = $previousHttps;

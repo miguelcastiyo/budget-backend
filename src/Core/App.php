@@ -23,6 +23,7 @@ use App\Controllers\QuickUnlockController;
 use App\Controllers\EncryptedRecordController;
 use App\Database\Connection;
 use App\Http\RequestOrigin;
+use App\Http\SecurityHeaders;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Http\Response;
@@ -49,8 +50,45 @@ final class App
         private readonly Config $config,
         private readonly RateLimiter $rateLimiter,
         private readonly ErrorReporter $errorReporter,
-        private readonly RequestOrigin $requestOrigin
+        private readonly RequestOrigin $requestOrigin,
+        private readonly SecurityHeaders $securityHeaders
     ) {
+    }
+
+    /**
+     * Answers liveness (/health) and readiness (/ready) probes, with or without
+     * the /api/v1 prefix, without building the app. create() opens the database
+     * connection, and /health must never touch the database; /ready reports a
+     * database outage as JSON 503 instead of failing during app construction.
+     * Returns null for every other request.
+     */
+    public static function probe(Request $request): ?Response
+    {
+        if ($request->method !== 'GET') {
+            return null;
+        }
+
+        $check = match ($request->path) {
+            '/health', '/api/v1/health' => 'health',
+            '/ready', '/api/v1/ready' => 'ready',
+            default => null,
+        };
+        if ($check === null) {
+            return null;
+        }
+
+        $config = Config::load(dirname(__DIR__, 2));
+        $health = new HealthController(new StructuredLogger($config));
+        $response = $check === 'health'
+            ? $health->liveness()
+            : $health->readiness(static function () use ($config): void {
+                $pdo = Connection::make($config);
+                if ($pdo->query('SELECT 1') === false) {
+                    throw new \RuntimeException('Database readiness query failed');
+                }
+            });
+
+        return (new SecurityHeaders(new RequestOrigin($config)))->apply($request, $response);
     }
 
     public static function create(): self
@@ -78,7 +116,6 @@ final class App
         $auditLogController = new AuditLogController($pdo, $auth);
         $recentAuth = new \App\Privacy\RecentAuthGuard($config);
         $profileController = new ProfileController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $authMethods, $recentAuth);
-        $healthController = new HealthController($structuredLogger, $requestOrigin);
         $financialStates = new FinancialPrivacyStateService($pdo);
         $vaultRepository = new VaultRepository($pdo);
         $privacyStatusController = new PrivacyStatusController($auth, $financialStates);
@@ -94,8 +131,6 @@ final class App
             $router->add($method, '/api/v1' . $path, $handler);
             $router->add($method, $path, $handler);
         };
-
-        $add('GET', '/health', fn(Request $request) => $healthController($request));
 
         $add('GET', '/auth/invitations', fn(Request $request) => $invitationController->list($request));
         $add('POST', '/auth/invitations', fn(Request $request) => $invitationController->create($request));
@@ -147,12 +182,12 @@ final class App
 
         $add('GET', '/me/audit-logs', fn(Request $request) => $auditLogController->list($request));
 
-        return new self($router, $config, $rateLimiter, $errorReporter, $requestOrigin);
+        return new self($router, $config, $rateLimiter, $errorReporter, $requestOrigin, new SecurityHeaders($requestOrigin));
     }
 
     public function handle(Request $request): Response
     {
-        $requestId = $this->requestId($request);
+        $requestId = $request->id();
 
         try {
             $this->enforceRateLimits($request);
@@ -187,8 +222,7 @@ final class App
             $response = Response::json($body, 500);
         }
 
-        return $this->applySecurityHeaders($request, $response)
-            ->withHeader('X-Request-ID', $requestId);
+        return $this->securityHeaders->apply($request, $response);
     }
 
     private function enforceRateLimits(Request $request): void
@@ -350,33 +384,5 @@ final class App
         }
 
         return $this->config->getBool('APP_DEBUG', false);
-    }
-
-    private function applySecurityHeaders(Request $request, Response $response): Response
-    {
-        $response = $response
-            ->withHeader('X-Content-Type-Options', 'nosniff')
-            ->withHeader('X-Frame-Options', 'DENY')
-            ->withHeader('Referrer-Policy', 'no-referrer')
-            ->withHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
-            ->withHeader('Cross-Origin-Resource-Policy', 'same-origin')
-            ->withHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-
-        if ($this->requestOrigin->isHttps($request)) {
-            $response = $response->withHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
-        }
-
-        return $response;
-    }
-
-
-    private function requestId(Request $request): string
-    {
-        $incoming = trim((string) ($request->header('X-Request-ID') ?? ''));
-        if (preg_match('/^[A-Za-z0-9._:-]{8,128}$/', $incoming) === 1) {
-            return $incoming;
-        }
-
-        return 'req_' . bin2hex(random_bytes(12));
     }
 }

@@ -12,6 +12,8 @@ final class Request
     /** @var array<string, mixed>|null */
     private ?array $json = null;
 
+    private ?string $id = null;
+
     /** @param array<string, string> $headers */
     public function __construct(
         public readonly string $method,
@@ -64,6 +66,25 @@ final class Request
     public function header(string $name): ?string
     {
         return $this->headers[strtolower($name)] ?? null;
+    }
+
+    /**
+     * Correlation ID for logs, error reports and the X-Request-ID response
+     * header. Echoes a well-formed incoming X-Request-ID, otherwise generates
+     * one. Stable for the lifetime of the request.
+     */
+    public function id(): string
+    {
+        if ($this->id !== null) {
+            return $this->id;
+        }
+
+        $incoming = trim((string) ($this->header('X-Request-ID') ?? ''));
+        $this->id = preg_match('/^[A-Za-z0-9._:-]{8,128}$/', $incoming) === 1
+            ? $incoming
+            : 'req_' . bin2hex(random_bytes(12));
+
+        return $this->id;
     }
 
     public function json(): array

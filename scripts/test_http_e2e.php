@@ -81,6 +81,15 @@ try {
         $users[] = [$id, $email];
     }
 
+    // 0. Health probes through the real front controller.
+    $live = request('GET', '/health');
+    expectStatus($live, 200, 'liveness probe');
+    check(($live[1]['check'] ?? '') === 'health' && ($live[1]['ok'] ?? false) === true, 'unexpected liveness body');
+    $ready = request('GET', '/ready');
+    expectStatus($ready, 200, 'readiness probe');
+    check(($ready[1]['dependencies']['database'] ?? '') === 'ok', 'readiness did not report the database as ok');
+    echo "HTTP health probes passed\n";
+
     // 1. Actual password login, cookie authentication, CSRF and logout.
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $users[0][1], 'password' => 'wrong']), 401, 'wrong password');
     expectStatus(request('GET', '/me/vault'), 401, 'anonymous access');
