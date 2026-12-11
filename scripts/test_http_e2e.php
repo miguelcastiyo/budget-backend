@@ -250,7 +250,26 @@ try {
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]), 422, 'reset token reuse');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $inviteePassword]), 401, 'old password after reset');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]), 200, 'new password after reset');
+    $resetMail = null;
+    foreach (array_reverse(file($tmp . '/mail.log', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) as $line) {
+        $entry = json_decode($line, true);
+        if (is_array($entry) && ($entry['to'] ?? '') === $inviteeEmail && str_contains((string) ($entry['subject'] ?? ''), 'Reset')) { $resetMail = $entry; break; }
+    }
+    check(is_array($resetMail) && str_contains((string) $resetMail['html'], 'name="color-scheme"') && str_contains((string) $resetMail['text'], 'This link expires in 30 minutes.'), 'reset email was not rendered with the mobile layout and relative expiry');
     echo "HTTP password reset passed\n";
+
+    // 7. Rate limiting tells the client how long to wait (5 reset requests per 10 minutes; 2 used above).
+    $limited = null;
+    for ($i = 0; $i < 6 && $limited === null; $i++) {
+        $attempt = request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']);
+        if ($attempt[0] === 429) $limited = $attempt;
+    }
+    check($limited !== null, 'password reset requests were never rate limited');
+    check(($limited[1]['error']['code'] ?? '') === 'RATE_LIMITED', 'unexpected rate-limit error code');
+    check(preg_match('/^Retry-After:\s*(\d+)\s*$/mi', $limited[3], $retryAfter) === 1 && (int) $retryAfter[1] > 0 && (int) $retryAfter[1] <= 600, 'rate-limited response has no valid Retry-After header');
+    check(($limited[1]['error']['details'] ?? null) === [['field' => 'retry_after_seconds', 'message' => $retryAfter[1]]], 'rate-limit details do not match Retry-After');
+    check(preg_match('/^Too many attempts\. Try again in \d+ (second|minute)s?\.$/', (string) ($limited[1]['error']['message'] ?? '')) === 1, 'rate-limit message does not name the wait');
+    echo "HTTP rate-limit Retry-After passed\n";
 } finally {
     proc_terminate($process);
     proc_close($process);

@@ -552,20 +552,13 @@ SQL;
     {
         $appUrl = rtrim((string) $this->config->get('APP_URL', 'http://localhost:8000'), '/');
         $inviteUrl = $appUrl . '/invite/' . rawurlencode($inviteToken);
-        $formattedExpiresAt = InviteEmailTemplate::formatPacificExpiry($expiresAt);
 
-        $text = implode(PHP_EOL, [
-            $body,
-            '',
-            'Accept invitation: ' . $inviteUrl,
-            'Expires ' . $formattedExpiresAt,
-            '',
-            'If this was not expected, you can ignore this email.',
-        ]);
-
-        $html = InviteEmailTemplate::render($inviteUrl, $expiresAt, $inviteeName, $body);
-
-        $this->mailer->send($toEmail, $subject, $text, $html);
+        $this->mailer->send(
+            $toEmail,
+            $subject,
+            InviteEmailTemplate::text($inviteUrl, $expiresAt, $body),
+            InviteEmailTemplate::html($inviteUrl, $expiresAt, $body)
+        );
     }
 
     /** @param array<string,mixed> $row */

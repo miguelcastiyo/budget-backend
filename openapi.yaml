@@ -1235,7 +1235,16 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorEnvelope'
     RateLimitedError:
-      description: Too many attempts in the configured rate-limit window.
+      description: >-
+        Too many attempts in the configured rate-limit window. The message names
+        the wait (for example "Too many attempts. Try again in 45 seconds."),
+        and `details` contains `{field: retry_after_seconds, message: "<seconds>"}`.
+      headers:
+        Retry-After:
+          description: Seconds until the rate-limit window resets.
+          schema:
+            type: integer
+            minimum: 1
       content:
         application/json:
           schema:

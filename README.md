@@ -239,7 +239,8 @@ Multi-method mutation remains intentionally disabled until the next phase.
 - Tokens/codes are not returned in API responses.
 - Session create/sign-in responses include `session.csrf_token` for cookie-session CSRF protection.
 - Session cookie is always `HttpOnly` + `SameSite=Lax`; `Secure` is enabled when `SESSION_COOKIE_SECURE=true` (or auto-enabled in production when unset).
-- Auth, invitation, profile-change, email-change, and account-conversion endpoints are rate limited and return `429 RATE_LIMITED` when exceeded.
+- Auth, invitation, profile-change, email-change, and account-conversion endpoints are rate limited and return `429 RATE_LIMITED` when exceeded, with a
+  `Retry-After` header and a message that names the wait.
 - Password reset emails are generic for unknown emails to avoid account enumeration. Completed resets revoke existing sessions and are audit logged.
 - Audit logs are recorded for invite acceptance/creation, profile updates, email changes, and account conversion to Google sign-in. Historical API-key audit rows remain readable. Owner/admin sessions can read recent events with `GET /me/audit-logs`.
 - Security headers are attached to API responses (`X-Content-Type-Options`, `X-Frame-Options`, CSP, etc.). HSTS is added on HTTPS requests.

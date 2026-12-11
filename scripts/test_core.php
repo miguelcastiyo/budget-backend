@@ -194,6 +194,28 @@ $withEnv(['TRUSTED_PROXY_SECRET' => $proxySecret, 'RATE_LIMIT_STORAGE_PATH' => $
     $assert($attempt($fromProxy($proxySecret, [RequestOrigin::CLIENT_IP_HEADER => '203.0.113.50'])), 'trusted proxy client has its own bucket');
     $assert($attempt($fromProxy($proxySecret, [RequestOrigin::CLIENT_IP_HEADER => '203.0.113.51'])), 'proxied clients are not limited by the proxy egress IP');
 });
+// A rate-limited client is told how long to wait: Retry-After header, details, and message.
+$withEnv(['RATE_LIMIT_STORAGE_PATH' => $rateLimitDir], static function (Config $config) use ($assert): void {
+    $limiter = new RateLimiter($config);
+    $key = 'retry-after-test:' . bin2hex(random_bytes(4));
+    $limiter->hit($key, 2, 120);
+    $limiter->hit($key, 2, 120);
+    try {
+        $limiter->hit($key, 2, 120);
+        throw new RuntimeException('third attempt was not rate limited');
+    } catch (HttpException $error) {
+        $assert($error->status === 429 && $error->errorCode === 'RATE_LIMITED', 'rate limit returns 429 RATE_LIMITED');
+        $retryAfter = (int) ($error->headers['Retry-After'] ?? 0);
+        $assert($retryAfter >= 118 && $retryAfter <= 120, 'Retry-After reflects the remaining window');
+        $assert($error->details() === [['field' => 'retry_after_seconds', 'message' => (string) $retryAfter]], 'rate limit details carry retry_after_seconds');
+        $assert($error->getMessage() === 'Too many attempts. Try again in 2 minutes.', 'rate limit message names the wait: ' . $error->getMessage());
+    }
+});
+$assert(RateLimiter::describeWait(1) === '1 second', 'wait of one second');
+$assert(RateLimiter::describeWait(45) === '45 seconds', 'wait under a minute is in seconds');
+$assert(RateLimiter::describeWait(60) === '1 minute', 'wait of one minute');
+$assert(RateLimiter::describeWait(61) === '2 minutes', 'wait rounds up to whole minutes');
+$assert(RateLimiter::describeWait(600) === '10 minutes', 'wait of ten minutes');
 array_map('unlink', glob($rateLimitDir . '/*.json') ?: []);
 @rmdir($rateLimitDir);
 

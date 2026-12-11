@@ -62,12 +62,30 @@ final class RateLimiter
             fflush($fp);
 
             if ($count > $maxAttempts) {
-                throw new HttpException(429, 'RATE_LIMITED', 'Too many attempts. Please try again later.');
+                $retryAfter = max(1, $windowStart + $windowSeconds - $now);
+                throw new HttpException(
+                    429,
+                    'RATE_LIMITED',
+                    'Too many attempts. Try again in ' . self::describeWait($retryAfter) . '.',
+                    [['field' => 'retry_after_seconds', 'message' => (string) $retryAfter]],
+                    ['Retry-After' => (string) $retryAfter]
+                );
             }
         } finally {
             flock($fp, LOCK_UN);
             fclose($fp);
         }
+    }
+
+    /** "45 seconds", "1 minute", "10 minutes": rounded up so the client never retries too early. */
+    public static function describeWait(int $seconds): string
+    {
+        if ($seconds < 60) {
+            return $seconds === 1 ? '1 second' : $seconds . ' seconds';
+        }
+
+        $minutes = (int) ceil($seconds / 60);
+        return $minutes === 1 ? '1 minute' : $minutes . ' minutes';
     }
 
     private function storagePath(): string

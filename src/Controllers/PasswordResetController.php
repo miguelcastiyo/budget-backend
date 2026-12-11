@@ -10,7 +10,7 @@ use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Http\Response;
-use App\Mail\InviteEmailTemplate;
+use App\Mail\PasswordResetEmailTemplate;
 use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
@@ -188,37 +188,12 @@ final class PasswordResetController
     {
         $appUrl = rtrim((string) $this->config->get('APP_URL', 'http://localhost:8000'), '/');
         $resetUrl = $appUrl . '/password-reset/' . rawurlencode($resetToken);
-        $expiresLabel = InviteEmailTemplate::formatPacificExpiry($expiresAt);
-        $name = trim($displayName) !== '' ? trim($displayName) : 'there';
 
-        $subject = 'Reset your Budget password';
-        $text = implode(PHP_EOL, [
-            'Hi ' . $name . ',',
-            '',
-            'Use this link to reset your Budget password:',
-            $resetUrl,
-            '',
-            'This link expires ' . $expiresLabel . '.',
-            '',
-            'If you did not request this, you can ignore this email.',
-        ]);
-
-        $safeResetUrl = htmlspecialchars($resetUrl, ENT_QUOTES, 'UTF-8');
-        $safeName = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
-        $safeExpires = htmlspecialchars($expiresLabel, ENT_QUOTES, 'UTF-8');
-        $html = <<<HTML
-<!doctype html>
-<html>
-  <body style="font-family: Arial, sans-serif; color: #111827;">
-    <p>Hi {$safeName},</p>
-    <p>Use this link to reset your Budget password:</p>
-    <p><a href="{$safeResetUrl}">Reset password</a></p>
-    <p>This link expires {$safeExpires}.</p>
-    <p>If you did not request this, you can ignore this email.</p>
-  </body>
-</html>
-HTML;
-
-        $this->mailer->send($toEmail, $subject, $text, $html);
+        $this->mailer->send(
+            $toEmail,
+            PasswordResetEmailTemplate::SUBJECT,
+            PasswordResetEmailTemplate::text($resetUrl, $expiresAt, $displayName),
+            PasswordResetEmailTemplate::html($resetUrl, $expiresAt, $displayName)
+        );
     }
 }

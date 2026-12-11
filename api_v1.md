@@ -2201,7 +2201,10 @@ Common codes:
 
 ## 18) Rate Limits
 
-Rate limited endpoints return `429 RATE_LIMITED`.
+Rate limited endpoints return `429 RATE_LIMITED` with a `Retry-After` header
+(seconds until the window resets). The error message names the wait, for
+example `Too many attempts. Try again in 45 seconds.`, and `details` contains
+`{"field": "retry_after_seconds", "message": "45"}`.
 
 Public auth flows are limited by client address:
 - `POST /auth/sessions/password`

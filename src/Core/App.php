@@ -225,6 +225,9 @@ final class App
                     'details' => $e->details(),
                 ],
             ], $e->status);
+            foreach ($e->headers as $name => $value) {
+                $response = $response->withHeader($name, $value);
+            }
         } catch (Throwable $e) {
             $this->errorReporter->reportException($request, $e, 500, $requestId);
             $response = self::internalErrorResponse($e, $this->config);
