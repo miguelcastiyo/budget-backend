@@ -33,7 +33,6 @@ $tables = [
     'encrypted_record_batches',
     'encrypted_record_sync_state',
     'encrypted_financial_records',
-    'encrypted_record_changes',
     'audit_logs',
 ];
 

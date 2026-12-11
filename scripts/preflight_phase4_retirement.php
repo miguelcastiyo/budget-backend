@@ -14,7 +14,7 @@ $pdo = App\Database\Connection::make($config);
 $required = [
     'users', 'user_sessions', 'user_financial_vaults', 'vault_quick_unlock_credentials',
     'webauthn_challenges', 'encrypted_record_sync_state', 'encrypted_record_batches', 'encrypted_financial_records',
-    'encrypted_record_changes', 'audit_logs',
+    'audit_logs',
 ];
 $candidates = [
     'financial_privacy_migrations', 'financial_privacy_cleanup_jobs',
@@ -23,6 +23,7 @@ $candidates = [
     'recurring_expenses', 'budget_settings', 'budget_settings_versions',
     'monthly_closeouts', 'monthly_closeout_allocations', 'transactions',
     'recurring_expense_occurrences', 'fund_entries', 'csv_import_runs', 'csv_export_runs',
+    'encrypted_record_changes',
 ];
 
 $present = array_fill_keys(array_map('strval', $pdo->query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'")->fetchAll(PDO::FETCH_COLUMN)), true);

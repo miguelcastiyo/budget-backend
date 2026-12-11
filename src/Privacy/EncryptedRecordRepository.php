@@ -59,17 +59,6 @@ final class EncryptedRecordRepository
     }
 
     /** @param array<string,mixed> $data */
-    public function appendChange(int $userId, array $data): void
-    {
-        $stmt = $this->pdo->prepare('INSERT INTO encrypted_record_changes (user_id, vault_id, record_id, envelope_version, record_revision, iv, ciphertext, sync_sequence, is_deleted) VALUES (:user_id, :vault_id, :record_id, :version, :revision, :iv, :ciphertext, :sequence, :deleted)');
-        $stmt->execute([
-            ':user_id' => $userId, ':vault_id' => $data['vault_id'], ':record_id' => $data['record_id'], ':version' => $data['envelope_version'],
-            ':revision' => $data['record_revision'], ':iv' => $data['iv'] ?? null, ':ciphertext' => $data['ciphertext'] ?? null,
-            ':sequence' => $data['sync_sequence'], ':deleted' => (int) ($data['is_deleted'] ?? 0),
-        ]);
-    }
-
-    /** @param array<string,mixed> $data */
     public function update(int $userId, string $recordId, array $data): void
     {
         $stmt = $this->pdo->prepare('UPDATE encrypted_financial_records SET envelope_version = :version, record_revision = :revision, iv = :iv, ciphertext = :ciphertext, sync_sequence = :sequence, is_deleted = 0, deleted_at = NULL, last_mutation_id = :mutation_id, last_mutation_digest = :digest WHERE user_id = :user_id AND record_id = :record_id');
@@ -92,8 +81,7 @@ final class EncryptedRecordRepository
      * Compacted change feed: the current state of every record whose latest
      * mutation is after the cursor, each record at most once. It is read from
      * encrypted_financial_records, which holds each record's latest revision
-     * and sync_sequence, rather than replaying every revision from the
-     * append-only encrypted_record_changes log. A record that changes again
+     * and sync_sequence; superseded revisions are not kept. A record that changes again
      * while a client pages through the feed moves to a higher sequence and is
      * delivered again on a later page.
      *

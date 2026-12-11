@@ -15,7 +15,7 @@ $required = [
     'vault_quick_unlock_credentials', 'webauthn_challenges', 'vault_unlock_grace_keys',
     'passkey_credentials', 'passkey_challenges',
     'encrypted_record_sync_state', 'encrypted_record_batches', 'encrypted_financial_records',
-    'encrypted_record_changes', 'email_change_requests',
+    'email_change_requests',
     'password_reset_requests', 'audit_logs',
 ];
 $forbidden = [
@@ -25,7 +25,7 @@ $forbidden = [
     'recurring_expenses', 'budget_settings', 'budget_settings_versions',
     'monthly_closeouts', 'monthly_closeout_allocations', 'transactions',
     'recurring_expense_occurrences', 'fund_entries', 'csv_import_runs',
-    'csv_export_runs',
+    'csv_export_runs', 'encrypted_record_changes',
 ];
 
 preg_match_all('/^CREATE TABLE ([a-z0-9_]+)/m', $schema, $matches);
@@ -43,7 +43,7 @@ foreach ($forbidden as $table) {
     }
 }
 
-foreach (['encrypted_record_sync_state', 'encrypted_financial_records', 'encrypted_record_changes', 'audit_logs'] as $table) {
+foreach (['encrypted_record_sync_state', 'encrypted_financial_records', 'audit_logs'] as $table) {
     if (!str_contains($schema, 'CREATE TABLE ' . $table . ' (')) {
         throw new RuntimeException("encrypted-era table is missing: {$table}");
     }

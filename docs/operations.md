@@ -102,6 +102,36 @@ it may predate encrypted cutover, resurrect revoked sessions, or contain old
 wrappers. Review migrations and privacy state before any DNS or authority
 switch.
 
+## Data retention prune
+
+`scripts/prune_expired.php` deletes data the application no longer needs and
+prints one JSON line of counts. Run it daily as the PHP-FPM user (the owner
+of `storage/rate-limit/`, normally `www-data`), so it can remove the files
+PHP-FPM creates, and send its output to syslog:
+
+```bash
+sudo crontab -u www-data -e
+```
+
+```cron
+17 3 * * * cd /var/www/budget-backend && /usr/bin/php scripts/prune_expired.php 2>&1 | /usr/bin/logger -t budget-prune
+```
+
+Check runs with `journalctl -t budget-prune` (or `grep budget-prune /var/log/syslog`).
+
+| Data | Removed when |
+| --- | --- |
+| `user_sessions` (unlock grace keys cascade) | expired or revoked more than `RETENTION_EXPIRED_DAYS` (30) ago |
+| `email_change_requests`, `password_reset_requests` | expired more than `RETENTION_EXPIRED_DAYS` ago |
+| `webauthn_challenges`, `passkey_challenges` | expired more than a day ago |
+| `encrypted_record_batches` (replay results, contain ciphertext) | created more than `RETENTION_BATCH_REPLAY_DAYS` (7) ago |
+| `audit_logs` | created more than `AUDIT_LOG_RETENTION_DAYS` (365) ago; `0` keeps them forever, never fewer than 30 days |
+| rate-limit and proxy-monitor files in `RATE_LIMIT_STORAGE_PATH` | untouched for a day |
+
+Removed sessions also drop out of a user's device list. The script is safe
+to rerun and refuses to run alongside itself. Snapshot copies remain until the
+snapshot-retention boundary above.
+
 ## Logging and audit safety
 
 Operational events use allow-listed metadata only. Never log request/response

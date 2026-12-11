@@ -42,7 +42,6 @@ try {
     echo "Encrypted record batch tests passed\n";
 } finally {
     $pdo->prepare('DELETE FROM encrypted_record_batches WHERE user_id=:id')->execute([':id'=>$userId]);
-    $pdo->prepare('DELETE FROM encrypted_record_changes WHERE user_id=:id')->execute([':id'=>$userId]);
     $pdo->prepare('DELETE FROM encrypted_financial_records WHERE user_id=:id')->execute([':id'=>$userId]);
     $pdo->prepare('DELETE FROM encrypted_record_sync_state WHERE user_id=:id')->execute([':id'=>$userId]);
     $pdo->prepare('DELETE FROM user_financial_vaults WHERE user_id=:id')->execute([':id'=>$userId]);

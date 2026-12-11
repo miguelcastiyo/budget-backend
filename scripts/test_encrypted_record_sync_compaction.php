@@ -101,10 +101,12 @@ try {
     $allDeleted = $service->sync($auth, '0', 100);
     check($allDeleted['changes'] === [] && $allDeleted['next_cursor'] === '11' && !$allDeleted['has_more'], 'all-deleted full sync incorrect');
 
-    // The append-only change log still records every mutation.
-    $log = $pdo->prepare('SELECT COUNT(*) FROM encrypted_record_changes WHERE user_id = :user_id');
-    $log->execute([':user_id' => $userId]);
-    check((int) $log->fetchColumn() === 11, 'change log no longer records every mutation');
+    // Superseded revisions are not retained: the server keeps one row per record.
+    $rows = $pdo->prepare('SELECT COUNT(*) FROM encrypted_financial_records WHERE user_id = :user_id');
+    $rows->execute([':user_id' => $userId]);
+    check((int) $rows->fetchColumn() === 4, 'server retains more than one row per record');
+    $log = $pdo->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'encrypted_record_changes'");
+    check((int) $log->fetchColumn() === 0, 'retired encrypted_record_changes table still exists');
 
     // Cursor validation is unchanged.
     try { $service->sync($auth, '12', 10); throw new RuntimeException('cursor ahead of the account was accepted'); }
@@ -113,7 +115,6 @@ try {
     echo "Encrypted record sync compaction tests passed\n";
 } finally {
     $pdo->prepare('DELETE FROM audit_logs WHERE actor_user_id = :id')->execute([':id' => $userId]);
-    $pdo->prepare('DELETE FROM encrypted_record_changes WHERE user_id = :id')->execute([':id' => $userId]);
     $pdo->prepare('DELETE FROM encrypted_financial_records WHERE user_id = :id')->execute([':id' => $userId]);
     $pdo->prepare('DELETE FROM encrypted_record_sync_state WHERE user_id = :id')->execute([':id' => $userId]);
     $pdo->prepare('DELETE FROM user_financial_vaults WHERE user_id = :id')->execute([':id' => $userId]);

@@ -47,6 +47,7 @@ php scripts/test_encrypted_record_sync_compaction.php
 php scripts/test_encrypted_by_default_lifecycle.php
 php scripts/test_session_reauthentication.php
 php scripts/test_session_sliding_expiry.php
+php scripts/test_retention_pruner.php
 php scripts/test_vault_unlock_grace.php
 php scripts/test_passkeys.php
 php scripts/test_google_sign_in.php

@@ -77,7 +77,7 @@ foreach (['FinancialReadPolicy', 'FinancialWritePolicy', 'financialRead(', 'fina
     }
 }
 
-foreach (['encrypted_record_sync_state', 'encrypted_financial_records', 'encrypted_record_changes'] as $table) {
+foreach (['encrypted_record_sync_state', 'encrypted_financial_records'] as $table) {
     if (!preg_match('/CREATE TABLE ' . preg_quote($table, '/') . '\s*\(/', $schema)) {
         throw new RuntimeException("encrypted persistence table is missing: {$table}");
     }

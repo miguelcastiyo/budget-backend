@@ -46,6 +46,20 @@ try {
 } catch (HttpException $error) {
     $assert($error->status === 404 && $error->errorCode === 'NOT_FOUND', 'router rejects unmatched methods');
 }
+$router->add('GET', '/request-only', static fn(Request $request): Response => Response::json(['ok' => true]));
+$assert(json_decode($router->dispatch(new Request('GET', '/request-only', '', [], [], [], [], []))->body, true)['ok'] === true, 'router calls request-only handlers');
+// A handler runs at most once: an error raised inside it is never retried.
+$handlerRuns = 0;
+$router->add('GET', '/fails-inside', static function (Request $request) use (&$handlerRuns): Response {
+    $handlerRuns++;
+    throw new ArgumentCountError('raised inside the handler');
+});
+try {
+    $router->dispatch(new Request('GET', '/fails-inside', '', [], [], [], [], []));
+    throw new RuntimeException('router swallowed a handler error');
+} catch (ArgumentCountError) {
+    $assert($handlerRuns === 1, 'router re-ran a handler after it failed');
+}
 
 $assert((bool) preg_match('/^tst_[a-f0-9]{20}$/', Str::randomId('tst')), 'random IDs retain the expected shape');
 $assert(count(ContextIconKeys::all()) === 33, 'context icon vocabulary remains stable');

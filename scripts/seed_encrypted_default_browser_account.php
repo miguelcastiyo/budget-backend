@@ -14,7 +14,7 @@ $pdo->beginTransaction();
 try {
     $old = $pdo->prepare('SELECT id FROM users WHERE email = :email'); $old->execute([':email' => $email]);
     foreach ($old->fetchAll(PDO::FETCH_COLUMN) as $oldUserId) {
-        foreach (['encrypted_record_batches','encrypted_record_changes','encrypted_financial_records','encrypted_record_sync_state','user_financial_vaults','user_sessions','password_credentials','auth_identities'] as $table) $pdo->prepare("DELETE FROM {$table} WHERE user_id = :uid")->execute([':uid' => (int) $oldUserId]);
+        foreach (['encrypted_record_batches','encrypted_financial_records','encrypted_record_sync_state','user_financial_vaults','user_sessions','password_credentials','auth_identities'] as $table) $pdo->prepare("DELETE FROM {$table} WHERE user_id = :uid")->execute([':uid' => (int) $oldUserId]);
         $pdo->prepare('DELETE FROM users WHERE id = :uid')->execute([':uid' => (int) $oldUserId]);
     }
     $passwordHash = password_hash($password, PASSWORD_DEFAULT);

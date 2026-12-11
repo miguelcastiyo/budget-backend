@@ -10,6 +10,7 @@ $scripts = [
     'scripts/test_auth_method_domain.php',
     'scripts/test_session_reauthentication.php',
     'scripts/test_session_sliding_expiry.php',
+    'scripts/test_retention_pruner.php',
     'scripts/test_vault_unlock_grace.php',
     'scripts/test_passkeys.php',
     'scripts/test_google_sign_in.php',

@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace App\Http;
 
-use ArgumentCountError;
-
 final class Router
 {
     /** @var list<array{method:string,pattern:string,handler:callable}> */
@@ -41,11 +39,9 @@ final class Router
                 }
             }
 
-            try {
-                return ($route['handler'])($request, $params);
-            } catch (ArgumentCountError) {
-                return ($route['handler'])($request);
-            }
+            // Handlers that take only the request ignore the extra argument;
+            // PHP passes surplus arguments to user functions without error.
+            return ($route['handler'])($request, $params);
         }
 
         throw new HttpException(404, 'NOT_FOUND', 'Route not found');
