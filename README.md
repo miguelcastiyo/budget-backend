@@ -7,6 +7,7 @@
 - [Encryption architecture](docs/encryption.md)
 - [Privacy migration](docs/migration.md)
 - [Vault unlock grace](docs/unlock-grace.md)
+- [Passkey sign-in](docs/passkeys.md)
 - [Backend testing](docs/testing.md)
 - [Backend operations](docs/operations.md)
 - [API contract](openapi.yaml) (source of truth)
@@ -27,6 +28,8 @@ The public backend surface is limited to account, security, operational, and
 encrypted-record concerns:
 
 - Invite-only authentication, sessions, password reset, and account deletion.
+- Passkey sign-in (Face ID / Touch ID) as an add-on to password or Google
+  ([docs/passkeys.md](docs/passkeys.md)).
 - Profile, preferences, onboarding status, email changes, and Google conversion.
 - Vault setup, passphrase and recovery metadata, migration status, Quick Unlock,
   unlock grace ([docs/unlock-grace.md](docs/unlock-grace.md)), device
@@ -124,7 +127,7 @@ Rate limiting, audit logs and session records all identify the client through
   `TRUSTED_PROXY_SECRET` in the backend environment and in the Vercel project
   (server-only, never `NEXT_PUBLIC_`). Rotate by updating both.
 
-Configure WebAuthn Quick Unlock explicitly:
+Configure WebAuthn (Quick Unlock and passkey sign-in) explicitly:
 ```bash
 WEBAUTHN_RP_ID=budget.example.com
 WEBAUTHN_RP_NAME=Budget
@@ -143,6 +146,17 @@ VAULT_UNLOCK_GRACE_MAX_HOURS=12
 RATE_LIMIT_UNLOCK_GRACE_MAX=30
 RATE_LIMIT_UNLOCK_GRACE_WINDOW_SECONDS=600
 ```
+
+Passkey sign-in (shares the WebAuthn settings above):
+```bash
+PASSKEY_SIGNIN_CHALLENGE_TTL_SECONDS=300   # autofill sign-in waits on the user; 1-600
+RATE_LIMIT_PASSKEY_OPTIONS_MAX=30          # per client IP, per window
+RATE_LIMIT_PASSKEY_OPTIONS_WINDOW_SECONDS=60
+RATE_LIMIT_PASSKEY_CHANGE_MAX=20           # register/remove/reauth options, per session
+RATE_LIMIT_PASSKEY_CHANGE_WINDOW_SECONDS=600
+```
+Passkey sign-in attempts (`POST /auth/sessions/passkey`) share the
+`RATE_LIMIT_AUTH_*` sign-in limit with password and Google sign-in.
 
 Configure backend error reporting:
 ```bash

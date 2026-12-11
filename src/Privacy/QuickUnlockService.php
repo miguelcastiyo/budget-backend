@@ -9,6 +9,7 @@ use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Security\AuditLogger;
+use App\Security\WebAuthnRelyingParty;
 use App\Support\Str;
 use PDO;
 use Throwable;
@@ -19,9 +20,7 @@ use Webauthn\AuthenticatorAttestationResponseValidator;
 use Webauthn\AuthenticatorSelectionCriteria;
 use Webauthn\AuthenticationExtensions\AuthenticationExtensions;
 use Webauthn\AuthenticationExtensions\PseudoRandomFunctionInputExtensionBuilder;
-use Webauthn\AttestationStatement\AttestationStatementSupportManager;
 use Webauthn\CeremonyStep\CeremonyStepManagerFactory;
-use Webauthn\Denormalizer\WebauthnSerializerFactory;
 use Webauthn\PublicKeyCredential;
 use Webauthn\PublicKeyCredentialCreationOptions;
 use Webauthn\PublicKeyCredentialDescriptor;
@@ -36,6 +35,8 @@ final class QuickUnlockService
     private const PURPOSE_REG = 'quick_unlock_registration';
     private const PURPOSE_ASSERT = 'quick_unlock_assertion';
 
+    private readonly WebAuthnRelyingParty $relyingParty;
+
     public function __construct(
         private readonly PDO $pdo,
         private readonly Config $config,
@@ -43,8 +44,11 @@ final class QuickUnlockService
         private readonly VaultRepository $vaults,
         private readonly RecentAuthGuard $recentAuth,
         private readonly QuickUnlockRepository $repository,
-        private readonly AuditLogger $audit
-    ) {}
+        private readonly AuditLogger $audit,
+        ?WebAuthnRelyingParty $relyingParty = null
+    ) {
+        $this->relyingParty = $relyingParty ?? new WebAuthnRelyingParty($config);
+    }
 
     public function registrationOptions(AuthContext $auth, Request $request): array
     {
@@ -105,52 +109,14 @@ final class QuickUnlockService
 
     private function interactive(AuthContext $auth): void { if($auth->authType!=='session'||$auth->sessionId===null)throw new HttpException(403,'SESSION_REQUIRED','Interactive session required'); }
     private function vaultRequired(int $userId): void { if($this->vaults->findByUser($userId)===null)throw new HttpException(409,'QUICK_UNLOCK_VAULT_REQUIRED','Initialize the Vault before enrolling Quick Unlock'); }
-    private function rpId(): string
-    {
-        $value = trim((string) ($this->config->get('WEBAUTHN_RP_ID') ?? ''));
-        $production = strtolower(trim((string) ($this->config->get('APP_ENV', 'local') ?? 'local'))) === 'production';
-        if ($value === '') {
-            if ($production) throw new HttpException(500, 'WEBAUTHN_RP_ID_NOT_CONFIGURED', 'WebAuthn RP ID is not configured');
-            return 'localhost';
-        }
-        if (str_contains($value, '://') || str_contains($value, '*') || str_contains($value, '/')) {
-            throw new HttpException(500, 'WEBAUTHN_RP_ID_INVALID', 'WebAuthn RP ID is invalid');
-        }
-        return strtolower($value);
-    }
-    private function origins(): array
-    {
-        $value = trim((string) ($this->config->get('WEBAUTHN_ALLOWED_ORIGINS') ?? ''));
-        $production = strtolower(trim((string) ($this->config->get('APP_ENV', 'local') ?? 'local'))) === 'production';
-        if ($value === '') {
-            if ($production) throw new HttpException(500, 'WEBAUTHN_ORIGIN_NOT_CONFIGURED', 'WebAuthn origin is not configured');
-            return ['http://localhost:3000', 'http://127.0.0.1:3000'];
-        }
-        $origins = array_values(array_filter(array_map('trim', explode(',', $value))));
-        if ($origins === [] || count($origins) !== count(array_unique($origins))) {
-            throw new HttpException(500, 'WEBAUTHN_ORIGIN_INVALID', 'WebAuthn origin is invalid');
-        }
-        $rpId = $this->rpId();
-        foreach ($origins as $origin) {
-            $parts = parse_url($origin);
-            $host = strtolower((string) ($parts['host'] ?? ''));
-            $scheme = strtolower((string) ($parts['scheme'] ?? ''));
-            if ($host === '' || !in_array($scheme, ['http', 'https'], true) || str_contains($origin, '*') || isset($parts['path']) && $parts['path'] !== '' || isset($parts['query']) || isset($parts['fragment']) || isset($parts['user']) || isset($parts['pass'])) {
-                throw new HttpException(500, 'WEBAUTHN_ORIGIN_INVALID', 'WebAuthn origin is invalid');
-            }
-            if ($production && ($scheme !== 'https' || in_array($host, ['localhost', '127.0.0.1', '::1'], true) || !($host === $rpId || str_ends_with($host, '.' . $rpId)))) {
-                throw new HttpException(500, 'WEBAUTHN_ORIGIN_INVALID', 'WebAuthn production origin is invalid');
-            }
-        }
-        return $origins;
-    }
-    private function ceremonyFactory(): CeremonyStepManagerFactory { $f=new CeremonyStepManagerFactory();$f->setAllowedOrigins($this->origins());return$f; }
-    private function serializer(): \Symfony\Component\Serializer\SerializerInterface { return (new WebauthnSerializerFactory(new AttestationStatementSupportManager()))->create(); }
-    private function serialize(object $value): string { return $this->serializer()->serialize($value,'json',[\Symfony\Component\Serializer\Normalizer\AbstractObjectNormalizer::SKIP_NULL_VALUES=>true]); }
-    private function deserialize(string $json,string $class): object { return $this->serializer()->deserialize($json,$class,'json'); }
-    private function credential(array $payload): PublicKeyCredential { if(!isset($payload['credential'])||!is_array($payload['credential']))throw new HttpException(422,'VALIDATION_ERROR','Credential payload is required');try{$c=$this->deserialize(json_encode($payload['credential'],JSON_THROW_ON_ERROR),PublicKeyCredential::class);if(!$c instanceof PublicKeyCredential)throw new \RuntimeException();return$c;}catch(Throwable){throw new HttpException(422,'VALIDATION_ERROR','Invalid credential payload');} }
-    private function saveOptions(AuthContext $auth,string $purpose,?string $quickId,string $challenge,object $options,array $meta): array { $json=$this->serialize($options);$ttl=$this->config->getInt('WEBAUTHN_CHALLENGE_TTL_SECONDS',60);if($ttl<1||$ttl>300)throw new HttpException(500,'WEBAUTHN_CHALLENGE_TTL_INVALID','WebAuthn challenge TTL is invalid');$id=$this->repository->createChallenge($auth->userId(),(string)$auth->sessionId,$purpose,$quickId,$challenge,$json,gmdate('Y-m-d H:i:s',time()+$ttl));$out=json_decode($json,true,512,JSON_THROW_ON_ERROR);$out['challenge_id']=$id;return$out; }
+    // Relying-party configuration and parsing live in App\Security\WebAuthnRelyingParty (shared with passkeys).
+    private function rpId(): string { return $this->relyingParty->rpId(); }
+    private function ceremonyFactory(): CeremonyStepManagerFactory { return $this->relyingParty->ceremonyFactory(); }
+    private function serialize(object $value): string { return $this->relyingParty->serialize($value); }
+    private function deserialize(string $json,string $class): object { return $this->relyingParty->deserialize($json,$class); }
+    private function credential(array $payload): PublicKeyCredential { return $this->relyingParty->credential($payload); }
+    private function saveOptions(AuthContext $auth,string $purpose,?string $quickId,string $challenge,object $options,array $meta): array { $json=$this->serialize($options);$ttl=$this->relyingParty->challengeTtl();$id=$this->repository->createChallenge($auth->userId(),(string)$auth->sessionId,$purpose,$quickId,$challenge,$json,gmdate('Y-m-d H:i:s',time()+$ttl));$out=json_decode($json,true,512,JSON_THROW_ON_ERROR);$out['challenge_id']=$id;return$out; }
     private function consume(AuthContext $auth,array $payload,string $purpose): array { $id=(int)($payload['challenge_id']??0);$r=$this->repository->consumeChallenge($id,$auth->userId(),(string)$auth->sessionId,$purpose);if($r===null)throw new HttpException(422,'WEBAUTHN_CHALLENGE_INVALID','WebAuthn challenge is invalid or expired');return$r; }
-    private function binary(mixed $value,string $field,int $min,int $max): string { if(!is_string($value)||$value==='')throw new HttpException(422,'VALIDATION_ERROR',$field.' is required');$encoded=strtr($value,'-_','+/');$remainder=strlen($encoded)%4;if($remainder!==0)$encoded.=str_repeat('=',4-$remainder);$v=base64_decode($encoded,true);if($v===false||strlen($v)<$min||strlen($v)>$max)throw new HttpException(422,'VALIDATION_ERROR','Invalid '.$field);return$v; }
-    private function b64(string $v): string { return rtrim(strtr(base64_encode($v),'+/','-_'),'='); }
+    private function binary(mixed $value,string $field,int $min,int $max): string { return WebAuthnRelyingParty::binary($value,$field,$min,$max); }
+    private function b64(string $v): string { return WebAuthnRelyingParty::b64($v); }
 }

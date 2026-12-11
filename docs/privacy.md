@@ -69,6 +69,20 @@ seven retained; MariaDB is on the snapshotted instance disk. Removing live
 plaintext does not remove historical snapshot copies until the retention
 boundary expires.
 
+## Passkey sign-in
+
+Passkeys authenticate a person; they do not unlock the Vault. The server
+stores each passkey's public key, signature counter, backup flags, a
+user-chosen label, and a random 32-byte WebAuthn user handle that is not
+derived from the user id or email. Private keys stay in the authenticator
+(for example iCloud Keychain). Sign-in challenges are random, single use and
+short lived, and are stored without a user until the passkey answers. Audit
+events (`passkey.registered`, `passkey.removed`, `session.passkey_signin`,
+`session.reauthenticated` with `method: passkey`) carry ids only, never
+credential ids, user handles, challenges or signatures. Passkeys are an
+add-on to password or Google sign-in, so password reset remains the recovery
+path.
+
 ## Browser trust boundary
 
 The browser decrypts encrypted financial data and holds the usable Vault key

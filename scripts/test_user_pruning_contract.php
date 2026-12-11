@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 $script = file_get_contents(__DIR__ . '/transition/prune_users.php');
 if ($script === false) throw new RuntimeException('Could not read user-pruning command');
-foreach (["'production' => 1", "'local' => 3", '--dry-run', '--confirm-delete', 'GET_LOCK', 'DELETE FROM users WHERE id <> :id', 'financial_privacy_state', 'encrypted_record_batches', 'monthly_closeouts', 'vault_unlock_grace_keys', 'privacy_safe_scope'] as $marker) {
+foreach (["'production' => 1", "'local' => 3", '--dry-run', '--confirm-delete', 'GET_LOCK', 'DELETE FROM users WHERE id <> :id', 'financial_privacy_state', 'encrypted_record_batches', 'monthly_closeouts', 'vault_unlock_grace_keys', 'passkey_credentials', 'passkey_challenges', 'privacy_safe_scope'] as $marker) {
     if (!str_contains($script, $marker)) throw new RuntimeException("user-pruning safety contract is missing {$marker}");
 }
 if (str_contains($script, 'TRUNCATE') || str_contains($script, 'DROP TABLE') || str_contains($script, 'SELECT * FROM users')) throw new RuntimeException('user-pruning command contains an unsafe broad operation');

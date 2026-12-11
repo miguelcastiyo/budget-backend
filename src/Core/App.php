@@ -11,6 +11,10 @@ use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\AuthMethodService;
+use App\Auth\PasskeyRepository;
+use App\Auth\PasskeyService;
+use App\Controllers\PasskeyController;
+use App\Security\WebAuthnRelyingParty;
 use App\Controllers\AuditLogController;
 use App\Controllers\InvitationController;
 use App\Controllers\SessionController;
@@ -136,10 +140,13 @@ final class App
         $invitations = new InvitationRepository($pdo);
         $sessionIssuer = new SessionIssuer($pdo, $config);
         $invitationController = new InvitationController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $invitations, $sessionIssuer);
-        $sessionController = new SessionController($pdo, $auth, $googleTokenVerifier, $auditLogger, $authIdentities, $passwordCredentials, $invitations, $sessionIssuer);
+        $recentAuth = new \App\Privacy\RecentAuthGuard($config);
+        $webAuthnRelyingParty = new WebAuthnRelyingParty($config);
+        $passkeyService = new PasskeyService($pdo, $config, new PasskeyRepository($pdo), $webAuthnRelyingParty, $recentAuth, $sessionIssuer, $auditLogger);
+        $passkeyController = new PasskeyController($auth, $passkeyService);
+        $sessionController = new SessionController($pdo, $auth, $googleTokenVerifier, $auditLogger, $authIdentities, $passwordCredentials, $invitations, $sessionIssuer, $passkeyService);
         $passwordResetController = new PasswordResetController($pdo, $mailer, $config, $auditLogger, $passwordCredentials);
         $auditLogController = new AuditLogController($pdo, $auth);
-        $recentAuth = new \App\Privacy\RecentAuthGuard($config);
         $profileController = new ProfileController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $authMethods, $recentAuth);
         $financialStates = new FinancialPrivacyStateService($pdo);
         $vaultRepository = new VaultRepository($pdo);
@@ -147,7 +154,7 @@ final class App
         $unlockGraceRepository = new UnlockGraceRepository($pdo);
         $vaultController = new VaultController($auth, new VaultService($pdo, $vaultRepository, $financialStates, $recentAuth, $auditLogger, $unlockGraceRepository));
         $unlockGraceController = new UnlockGraceController($auth, new UnlockGraceService($config, $financialStates, $vaultRepository, $unlockGraceRepository, $auditLogger));
-        $quickUnlockController = new QuickUnlockController($auth, new QuickUnlockService($pdo, $config, $financialStates, $vaultRepository, $recentAuth, new QuickUnlockRepository($pdo), $auditLogger));
+        $quickUnlockController = new QuickUnlockController($auth, new QuickUnlockService($pdo, $config, $financialStates, $vaultRepository, $recentAuth, new QuickUnlockRepository($pdo), $auditLogger, $webAuthnRelyingParty));
         $deviceLifecycle = new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), $auditLogger, $unlockGraceRepository);
         $deviceController = new \App\Controllers\DeviceController($pdo, $auth, $recentAuth, $deviceLifecycle);
         $encryptedRecordController = new EncryptedRecordController($auth, new EncryptedRecordService($pdo, new EncryptedRecordRepository($pdo), new VaultRepository($pdo), $financialStates, $auditLogger));
@@ -168,6 +175,8 @@ final class App
         $add('POST', '/auth/invitations/accept-google', fn(Request $request) => $invitationController->acceptGoogle($request));
         $add('POST', '/auth/sessions/password', fn(Request $request) => $sessionController->passwordSignIn($request));
         $add('POST', '/auth/sessions/google', fn(Request $request) => $sessionController->googleSignIn($request));
+        $add('POST', '/auth/passkeys/options', fn(Request $request) => $passkeyController->signInOptions($request));
+        $add('POST', '/auth/sessions/passkey', fn(Request $request) => $passkeyController->signIn($request));
         $add('POST', '/auth/sessions/reauth', fn(Request $request) => $sessionController->reauthenticate($request));
         $add('GET', '/auth/sessions/current', fn(Request $request) => $sessionController->refreshCsrf($request));
         $add('DELETE', '/auth/sessions/current', fn(Request $request) => $sessionController->signOut($request));
@@ -181,6 +190,11 @@ final class App
         $add('POST', '/me/auth-methods/password', fn(Request $request) => $profileController->addPassword($request));
         $add('PATCH', '/me/auth-methods/password', fn(Request $request) => $profileController->changePassword($request));
         $add('DELETE', '/me/auth-methods/password', fn(Request $request) => $profileController->removePassword($request));
+        $add('GET', '/me/passkeys', fn(Request $request) => $passkeyController->list($request));
+        $add('POST', '/me/passkeys/registration/options', fn(Request $request) => $passkeyController->registrationOptions($request));
+        $add('POST', '/me/passkeys/registration/complete', fn(Request $request) => $passkeyController->registrationComplete($request));
+        $add('POST', '/me/passkeys/reauth/options', fn(Request $request) => $passkeyController->reauthOptions($request));
+        $add('DELETE', '/me/passkeys/{passkey_id}', fn(Request $request, array $params) => $passkeyController->delete($request, $params));
         $add('GET', '/me/privacy', $privacyStatusController);
         $add('GET', '/me/vault', fn(Request $request) => $vaultController->get($request));
         $add('POST', '/me/vault', fn(Request $request) => $vaultController->initialize($request));
@@ -268,10 +282,19 @@ final class App
         $path = $this->normalizePath($request->path);
         $clientIdentifier = $this->clientIdentifier($request);
 
-        if ($method === 'POST' && in_array($path, ['/auth/sessions/password', '/auth/sessions/google', '/auth/sessions/reauth'], true)) {
+        if ($method === 'POST' && in_array($path, ['/auth/sessions/password', '/auth/sessions/google', '/auth/sessions/passkey', '/auth/sessions/reauth'], true)) {
             $max = $this->config->getInt('RATE_LIMIT_AUTH_MAX', 10);
             $window = $this->config->getInt('RATE_LIMIT_AUTH_WINDOW_SECONDS', 60);
             $this->rateLimiter->hit('auth:' . $path . ':' . $clientIdentifier, $max, $window);
+            return;
+        }
+
+        if ($method === 'POST' && $path === '/auth/passkeys/options') {
+            // Sign-in pages request options on load (passkey autofill), so this
+            // bucket is roomier than the sign-in attempt bucket above.
+            $max = $this->config->getInt('RATE_LIMIT_PASSKEY_OPTIONS_MAX', 30);
+            $window = $this->config->getInt('RATE_LIMIT_PASSKEY_OPTIONS_WINDOW_SECONDS', 60);
+            $this->rateLimiter->hit('passkey-options:' . $clientIdentifier, $max, $window);
             return;
         }
 
@@ -341,6 +364,17 @@ final class App
                 'unlock-grace',
                 $this->config->getInt('RATE_LIMIT_UNLOCK_GRACE_MAX', 30),
                 $this->config->getInt('RATE_LIMIT_UNLOCK_GRACE_WINDOW_SECONDS', 600)
+            );
+            return;
+        }
+
+        if (($method === 'POST' && preg_match('#^/me/passkeys/(registration/options|registration/complete|reauth/options)$#', $path) === 1)
+            || ($method === 'DELETE' && preg_match('#^/me/passkeys/[^/]+$#', $path) === 1)) {
+            $this->hitAuthenticatedRateLimit(
+                $request,
+                'passkey-change',
+                $this->config->getInt('RATE_LIMIT_PASSKEY_CHANGE_MAX', 20),
+                $this->config->getInt('RATE_LIMIT_PASSKEY_CHANGE_WINDOW_SECONDS', 600)
             );
             return;
         }

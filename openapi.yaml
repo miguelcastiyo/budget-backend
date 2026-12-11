@@ -424,6 +424,64 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
 
+  /auth/passkeys/options:
+    post:
+      tags: [Auth]
+      summary: Start a passkey sign-in
+      description: >-
+        Returns WebAuthn request options for a usernameless sign-in (empty
+        allowCredentials, userVerification required) plus a single-use
+        challenge_id. The challenge lasts PASSKEY_SIGNIN_CHALLENGE_TTL_SECONDS
+        (default 300) so it can back passkey autofill. Not cacheable.
+      security: []
+      responses:
+        '200':
+          description: WebAuthn request options
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PasskeyCeremonyOptions'}
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+  /auth/sessions/passkey:
+    post:
+      tags: [Auth]
+      summary: Sign in with a passkey
+      description: >-
+        Verifies the assertion for the challenge and starts a session exactly
+        like password sign-in. Failures are 401 UNAUTHENTICATED, except a
+        credential the server does not know, which is 401
+        PASSKEY_NOT_RECOGNIZED.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential]
+              properties:
+                challenge_id: {type: string, pattern: '^pkc_[a-f0-9]{20}$'}
+                credential: {$ref: '#/components/schemas/WebAuthnCredentialJson'}
+                client_type: {type: string, enum: [web, native], default: web}
+      responses:
+        '200':
+          description: Signed in
+          headers:
+            Set-Cookie:
+              schema:
+                type: string
+              description: Set when client_type is web
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+
   /auth/sessions/google:
     post:
       tags: [Auth]
@@ -474,6 +532,13 @@ paths:
                   properties:
                     method: {type: string, enum: [google]}
                     google_id_token: {type: string}
+                - type: object
+                  description: Challenge from POST /me/passkeys/reauth/options, bound to this session.
+                  required: [method, challenge_id, credential]
+                  properties:
+                    method: {type: string, enum: [passkey]}
+                    challenge_id: {type: string, pattern: '^pkc_[a-f0-9]{20}$'}
+                    credential: {$ref: '#/components/schemas/WebAuthnCredentialJson'}
       responses:
         '200':
           description: Reauthenticated and session rotated
@@ -610,6 +675,111 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
 
+  /me/passkeys:
+    get:
+      tags: [Auth]
+      summary: List the current user's passkeys
+      description: Passkeys are an add-on and are not part of /me/auth-methods.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      responses:
+        '200':
+          description: Passkeys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [passkeys, max_passkeys]
+                properties:
+                  passkeys:
+                    type: array
+                    items: {$ref: '#/components/schemas/Passkey'}
+                  max_passkeys: {type: integer, example: 10}
+  /me/passkeys/registration/options:
+    post:
+      tags: [Auth]
+      summary: Start adding a passkey
+      description: >-
+        Requires recent interactive authentication. Resident key and user
+        verification are required, attestation is none, and existing passkeys
+        are listed in excludeCredentials.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      responses:
+        '200':
+          description: WebAuthn creation options
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PasskeyCeremonyOptions'}
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+  /me/passkeys/registration/complete:
+    post:
+      tags: [Auth]
+      summary: Verify and save a new passkey
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, credential]
+              properties:
+                challenge_id: {type: string, pattern: '^pkc_[a-f0-9]{20}$'}
+                credential: {$ref: '#/components/schemas/WebAuthnCredentialJson'}
+                name: {type: string, maxLength: 80, description: 'Label such as "iPhone"; defaults to "Passkey"'}
+      responses:
+        '201':
+          description: Passkey saved
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Passkey'}
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+  /me/passkeys/reauth/options:
+    post:
+      tags: [Auth]
+      summary: Start a passkey re-authentication
+      description: Request options limited to the user's passkeys; finish with POST /auth/sessions/reauth and method passkey.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      responses:
+        '200':
+          description: WebAuthn request options
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/PasskeyCeremonyOptions'}
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+  /me/passkeys/{passkey_id}:
+    delete:
+      tags: [Auth]
+      summary: Remove a passkey
+      description: Requires recent interactive authentication.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      parameters:
+        - in: path
+          name: passkey_id
+          required: true
+          schema: {type: string, pattern: '^pk_[a-f0-9]{20}$'}
+      responses:
+        '204': {description: Passkey removed}
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
   /me/privacy:
     get:
       tags: [Privacy]
@@ -1713,6 +1883,40 @@ components:
           maxLength: 128
           pattern: '^[A-Za-z0-9_-]+$'
       required: [expected_revision, idempotency_key]
+
+    Passkey:
+      type: object
+      properties:
+        passkey_id: {type: string, pattern: '^pk_[a-f0-9]{20}$'}
+        name: {type: string, maxLength: 80}
+        created_at: {type: string, format: date-time}
+        last_used_at: {type: string, format: date-time, nullable: true}
+        synced:
+          type: boolean
+          description: The authenticator reported the passkey as backed up (for example iCloud Keychain).
+      required: [passkey_id, name, created_at, last_used_at, synced]
+
+    PasskeyCeremonyOptions:
+      type: object
+      description: >-
+        WebAuthn PublicKeyCredentialCreationOptions or RequestOptions in JSON
+        form (binary fields Base64URL), plus the challenge_id to send back.
+      additionalProperties: true
+      properties:
+        challenge_id: {type: string, pattern: '^pkc_[a-f0-9]{20}$'}
+        challenge: {type: string}
+      required: [challenge_id, challenge]
+
+    WebAuthnCredentialJson:
+      type: object
+      description: PublicKeyCredential JSON (PublicKeyCredential.toJSON()); binary fields Base64URL.
+      additionalProperties: true
+      properties:
+        id: {type: string}
+        rawId: {type: string}
+        type: {type: string, enum: [public-key]}
+        response: {type: object, additionalProperties: true}
+      required: [id, rawId, type, response]
 
     UnlockGraceResponse:
       type: object

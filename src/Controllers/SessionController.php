@@ -8,6 +8,7 @@ use App\Auth\AuthIdentityRepository;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\InvitationRepository;
+use App\Auth\PasskeyService;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\SessionIssuer;
 use App\Http\HttpException;
@@ -28,7 +29,8 @@ final class SessionController
         private readonly AuthIdentityRepository $identities,
         private readonly PasswordCredentialRepository $passwords,
         private readonly InvitationRepository $invitations,
-        private readonly SessionIssuer $sessions
+        private readonly SessionIssuer $sessions,
+        private readonly ?PasskeyService $passkeys = null
     ) {
     }
 
@@ -190,11 +192,14 @@ final class SessionController
         $method = (string) ($payload['method'] ?? '');
         $credential = $this->passwords->findForUser($ctx->userId());
         $identity = $this->identities->findForUserAndProvider($ctx->userId(), 'google');
-        if (!in_array($method, ['password', 'google'], true) || ($method === 'password' && !$credential) || ($method === 'google' && !$identity)) {
+        if (!in_array($method, ['password', 'google', 'passkey'], true) || ($method === 'password' && !$credential) || ($method === 'google' && !$identity) || ($method === 'passkey' && $this->passkeys === null)) {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Reauthentication method does not match the account');
         }
 
-        if ($method === 'password') {
+        if ($method === 'passkey') {
+            // Challenge from POST /me/passkeys/reauth/options, bound to this session.
+            $this->passkeys->verifyReauthentication($ctx, $payload);
+        } elseif ($method === 'password') {
             $password = (string) ($payload['password'] ?? '');
             if ($password === '' || !password_verify($password, (string) $credential['password_hash'])) {
                 throw new HttpException(401, 'UNAUTHENTICATED', 'Account verification failed');

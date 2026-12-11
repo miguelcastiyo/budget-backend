@@ -9,6 +9,7 @@ if (getenv('BACKEND_E2E_TEST') !== '1' || !preg_match('/^mysql:.*(?:^|;)dbname=b
     exit(2);
 }
 require __DIR__ . '/../src/bootstrap.php';
+require __DIR__ . '/support/SoftwareAuthenticator.php';
 $pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $root = dirname(__DIR__);
 $tmp = sys_get_temp_dir() . '/budget-http-e2e-' . bin2hex(random_bytes(8));
@@ -20,6 +21,9 @@ putenv('SESSION_COOKIE_SECURE=false');
 putenv('ERROR_ALERT_WEBHOOK_URL=');
 putenv('MAIL_TRANSPORT=log');
 putenv('MAIL_LOG_PATH=' . $tmp . '/mail.log');
+putenv('WEBAUTHN_RP_ID=localhost');
+putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
+putenv('RATE_LIMIT_AUTH_MAX=20');
 $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 if (!$socket) throw new RuntimeException("Cannot reserve HTTP port: {$error}");
 $address = stream_socket_get_name($socket, false);
@@ -258,6 +262,56 @@ try {
     $notRenewed = request('GET', '/me', null, $inviteeCookie);
     check($notRenewed[2] === '', 'session cookie re-sent inside the last-seen interval');
     echo "HTTP session maintenance passed\n";
+
+    // 5b. Passkeys: register on a recently authenticated session, sign in with one
+    // assertion (no email or password), re-authenticate, remove.
+    $passkey = new SoftwareAuthenticator();
+    expectStatus(request('POST', '/me/passkeys/registration/options', [], $inviteeCookie), 403, 'passkey registration without CSRF');
+    $registration = request('POST', '/me/passkeys/registration/options', [], $inviteeCookie, $newCsrf);
+    expectStatus($registration, 200, 'passkey registration options');
+    $registered = request('POST', '/me/passkeys/registration/complete', ['challenge_id' => $registration[1]['challenge_id'], 'credential' => $passkey->register($registration[1]), 'name' => 'iPhone'], $inviteeCookie, $newCsrf);
+    expectStatus($registered, 201, 'passkey registration');
+    $passkeyId = (string) ($registered[1]['passkey_id'] ?? '');
+    $listedPasskeys = request('GET', '/me/passkeys', null, $inviteeCookie);
+    expectStatus($listedPasskeys, 200, 'passkey list');
+    check(array_column($listedPasskeys[1]['passkeys'] ?? [], 'passkey_id') === [$passkeyId], 'registered passkey not listed');
+    $methodsAfterPasskey = request('GET', '/me/auth-methods', null, $inviteeCookie);
+    check(array_column($methodsAfterPasskey[1]['methods'] ?? [], 'type') === ['password'], 'passkey listed as an auth method');
+
+    $signInOptions = request('POST', '/auth/passkeys/options', []);
+    expectStatus($signInOptions, 200, 'passkey sign-in options');
+    check(preg_match('/^Cache-Control:\s*no-store/mi', $signInOptions[3]) === 1, 'passkey sign-in options are cacheable');
+    $passkeySignIn = request('POST', '/auth/sessions/passkey', ['challenge_id' => $signInOptions[1]['challenge_id'], 'credential' => $passkey->assert($signInOptions[1])]);
+    expectStatus($passkeySignIn, 200, 'passkey sign-in');
+    $passkeyCookie = $passkeySignIn[2]; $passkeyCsrf = $passkeySignIn[1]['session']['csrf_token'] ?? '';
+    check($passkeyCookie !== '' && $passkeyCookie !== $inviteeCookie && $passkeyCsrf !== '', 'passkey sign-in did not start a new cookie session');
+    $passkeyMe = request('GET', '/me', null, $passkeyCookie);
+    expectStatus($passkeyMe, 200, '/me on the passkey session');
+    check(($passkeyMe[1]['email'] ?? '') === $inviteeEmail, 'passkey session belongs to the wrong user');
+    expectStatus(request('POST', '/auth/sessions/passkey', ['challenge_id' => $signInOptions[1]['challenge_id'], 'credential' => $passkey->assert($signInOptions[1])]), 401, 'replayed passkey sign-in');
+    $strangerKey = new SoftwareAuthenticator();
+    $strangerKey->userHandle = random_bytes(32);
+    $strangerOptions = request('POST', '/auth/passkeys/options', []);
+    $stranger = request('POST', '/auth/sessions/passkey', ['challenge_id' => $strangerOptions[1]['challenge_id'], 'credential' => $strangerKey->assert($strangerOptions[1])]);
+    expectStatus($stranger, 401, 'unregistered passkey sign-in');
+    check(($stranger[1]['error']['code'] ?? '') === 'PASSKEY_NOT_RECOGNIZED', 'unregistered passkey error code');
+
+    $reauthOptions = request('POST', '/me/passkeys/reauth/options', [], $passkeyCookie, $passkeyCsrf);
+    expectStatus($reauthOptions, 200, 'passkey reauth options');
+    $passkeyReauth = request('POST', '/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $reauthOptions[1]['challenge_id'], 'credential' => $passkey->assert($reauthOptions[1])], $passkeyCookie, $passkeyCsrf);
+    expectStatus($passkeyReauth, 200, 'passkey reauth');
+    expectStatus(request('DELETE', '/me/passkeys/' . $passkeyId, null, $passkeyCookie, $passkeyCsrf), 204, 'passkey removal');
+    $afterRemoval = request('POST', '/auth/passkeys/options', []);
+    expectStatus(request('POST', '/auth/sessions/passkey', ['challenge_id' => $afterRemoval[1]['challenge_id'], 'credential' => $passkey->assert($afterRemoval[1])]), 401, 'removed passkey sign-in');
+
+    // Passkey sign-in attempts share the per-IP sign-in limit.
+    $passkeyLimited = null;
+    for ($i = 0; $i < 25 && $passkeyLimited === null; $i++) {
+        $attempt = request('POST', '/auth/sessions/passkey', ['challenge_id' => 'pkc_00000000000000000000', 'credential' => []]);
+        if ($attempt[0] === 429) $passkeyLimited = $attempt;
+    }
+    check($passkeyLimited !== null && preg_match('/^Retry-After:\s*\d+/mi', $passkeyLimited[3]) === 1, 'passkey sign-in is not rate limited');
+    echo "HTTP passkeys passed\n";
 
     // 6. Password reset: request, confirm, old password stops working.
     expectStatus(request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']), 202, 'reset for unknown email');

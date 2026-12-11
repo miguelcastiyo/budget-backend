@@ -2284,6 +2284,37 @@ and Vault passphrase or recovery replacement end it. Responses carrying
 `grace_key` are `Cache-Control: no-store`. The server never receives the
 wrapped Vault key.
 
+# Passkey sign-in
+
+Passkeys are discoverable WebAuthn credentials that sign a user in with one
+Face ID / Touch ID prompt. They are an **add-on**: they are not listed in
+`/me/auth-methods` and never count toward the last-sign-in-method rule, so
+every account keeps a password or Google. See
+[docs/passkeys.md](docs/passkeys.md) for the client protocol.
+
+- `POST /api/v1/auth/passkeys/options` (no auth) → `200` WebAuthn request
+  options plus `challenge_id`; `allowCredentials` is empty (usernameless).
+- `POST /api/v1/auth/sessions/passkey` `{challenge_id, credential, client_type?}`
+  → `200`, the same body and cookie/token as password sign-in.
+- `GET /api/v1/me/passkeys` → `200 {passkeys: [{passkey_id, name, created_at, last_used_at, synced}], max_passkeys}`
+- `POST /api/v1/me/passkeys/registration/options` (recent auth) → `200`
+  creation options plus `challenge_id`.
+- `POST /api/v1/me/passkeys/registration/complete` (recent auth)
+  `{challenge_id, credential, name?}` → `201` passkey.
+- `DELETE /api/v1/me/passkeys/{passkey_id}` (recent auth) → `204`.
+- `POST /api/v1/me/passkeys/reauth/options` → `200` request options limited to
+  the user's passkeys; complete with `POST /api/v1/auth/sessions/reauth`
+  `{method: "passkey", challenge_id, credential}`.
+
+Challenges are single use. Sign-in challenges last
+`PASSKEY_SIGNIN_CHALLENGE_TTL_SECONDS` (default 300); the others last
+`WEBAUTHN_CHALLENGE_TTL_SECONDS`. Sign-in failures are
+`401 UNAUTHENTICATED`, except a credential the server does not know, which is
+`401 PASSKEY_NOT_RECOGNIZED` (for example the Quick Unlock credential was
+picked). Registration failures are `422 WEBAUTHN_CHALLENGE_INVALID` or
+`422 WEBAUTHN_VERIFICATION_FAILED`; `409 PASSKEY_ALREADY_REGISTERED` and
+`409 PASSKEY_LIMIT_REACHED` (10 per user) are conflicts.
+
 `GET /api/v1/me/devices` lists coarse device metadata grouped by the opaque
 client-generated `device_id`. `DELETE /api/v1/me/devices/{device_id}` is
 session-only and recent-auth-protected and transactionally revokes every
