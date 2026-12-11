@@ -26,6 +26,10 @@ final class RequestOrigin
     public const SECRET_HEADER = 'X-Budget-Proxy-Secret';
     public const CLIENT_IP_HEADER = 'X-Budget-Client-IP';
     public const CLIENT_PROTO_HEADER = 'X-Budget-Client-Proto';
+    public const PROXY_ABSENT = 'absent';
+    public const PROXY_TRUSTED = 'trusted';
+    public const PROXY_REJECTED_MISMATCH = 'mismatch';
+    public const PROXY_REJECTED_BACKEND_UNSET = 'backend_secret_unset_or_weak';
     private const MIN_SECRET_LENGTH = 32;
 
     public function __construct(private readonly Config $config)
@@ -58,12 +62,27 @@ final class RequestOrigin
 
     public function isFromTrustedProxy(Request $request): bool
     {
-        $expected = (string) $this->config->get('TRUSTED_PROXY_SECRET', '');
-        if (strlen($expected) < self::MIN_SECRET_LENGTH) {
-            return false;
+        return $this->proxySecretStatus($request) === self::PROXY_TRUSTED;
+    }
+
+    /**
+     * How the request's proxy secret was judged. Only PROXY_TRUSTED enables the
+     * forwarded values; the two rejection results mean a proxy tried to identify
+     * itself and failed, which is always a misconfiguration (or an attacker
+     * guessing) and is reported by ProxyTrustMonitor.
+     */
+    public function proxySecretStatus(Request $request): string
+    {
+        $presented = (string) ($request->header(self::SECRET_HEADER) ?? '');
+        if ($presented === '') {
+            return self::PROXY_ABSENT;
         }
 
-        $presented = (string) ($request->header(self::SECRET_HEADER) ?? '');
-        return $presented !== '' && hash_equals($expected, $presented);
+        $expected = (string) $this->config->get('TRUSTED_PROXY_SECRET', '');
+        if (strlen($expected) < self::MIN_SECRET_LENGTH) {
+            return self::PROXY_REJECTED_BACKEND_UNSET;
+        }
+
+        return hash_equals($expected, $presented) ? self::PROXY_TRUSTED : self::PROXY_REJECTED_MISMATCH;
     }
 }

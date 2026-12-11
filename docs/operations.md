@@ -65,6 +65,20 @@ matching log entry. Set `ERROR_ALERT_WEBHOOK_URL` (with
 `ERROR_ALERT_WEBHOOK_FORMAT=slack|discord|json`) to alert on 5xx exceptions
 independently of the scheduled checks.
 
+A frontend proxy secret that fails verification is logged as
+`event=proxy_secret_rejected` (warning), at most once per 5 minutes per
+`result`:
+
+- `mismatch`: the Vercel and backend `TRUSTED_PROXY_SECRET` values differ.
+- `backend_secret_unset_or_weak`: Vercel sends a secret, but the backend's is
+  unset or shorter than 32 characters.
+
+Either way, requests still succeed. The backend uses `REMOTE_ADDR`, so every
+browser user shares Vercel's IPs for rate limits and session records. The
+monitor's probes through the frontend trigger the check, so a mismatch shows
+up within minutes of a deploy. The secret value is never logged. See the
+README, "Client IP and proxy trust".
+
 The following launch-monitoring check reports privacy-state counts only and
 does not expose financial data:
 

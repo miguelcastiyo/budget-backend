@@ -34,6 +34,7 @@ use App\Http\Response;
 use App\Http\Router;
 use App\Mail\Mailer;
 use App\Monitoring\ErrorReporter;
+use App\Monitoring\ProxyTrustMonitor;
 use App\Monitoring\StructuredLogger;
 use App\Security\AuditLogger;
 use App\Security\RateLimiter;
@@ -106,6 +107,8 @@ final class App
      */
     public static function serve(Request $request): Response
     {
+        self::reportProxyTrust($request);
+
         $probe = self::probe($request);
         if ($probe !== null) {
             return $probe;
@@ -118,6 +121,25 @@ final class App
         }
 
         return $app->handle($request);
+    }
+
+    /**
+     * Logs (throttled) when the frontend proxy presents a secret that fails
+     * verification. Runs before probes too, so the production monitor's calls
+     * through the frontend surface a mismatch within minutes. Requests without
+     * the header skip this entirely; a failure here never affects the response.
+     */
+    private static function reportProxyTrust(Request $request): void
+    {
+        if (($request->header(RequestOrigin::SECRET_HEADER) ?? '') === '') {
+            return;
+        }
+
+        try {
+            ProxyTrustMonitor::fromConfig(Config::load(dirname(__DIR__, 2)))->check($request);
+        } catch (Throwable) {
+            // Monitoring must never break request handling.
+        }
     }
 
     public static function create(): self

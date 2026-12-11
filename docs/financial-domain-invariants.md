@@ -94,7 +94,7 @@ Priority values: `high`, `medium`, `low`. Classifications are `financial_semanti
 | INV-CSV-008 | CSV | Blank mapped amounts can be skipped without creating transactions, duplicates, or validation errors. | Import committer | client_domain_authoritative | Amount strategy | Skipped count | Blank/zero | financial_semantic | high | `encrypted-domain fixture corpus` |
 | INV-CSV-009 | CSV | Duplicate detection follows current fingerprint semantics. | Import committer | client_domain_authoritative | Parsed rows/existing records | Imported/duplicate counts | Same financial row | data_integrity | high | `encrypted-domain fixture corpus` |
 | INV-CSV-010 | CSV | New taxonomy is created only on commit, not preview/dry run. | Import committer | shared_enforcement | Commit mode + rows | Taxonomy/rows | Existing values | data_integrity | high | `encrypted-domain fixture corpus` |
-| INV-CSV-011 | CSV | Rollback soft-deletes imported transactions but leaves Tags/Cards. | Import rollback | shared_enforcement | Import run | Rolled-back state | Partial run | data_integrity | high | `encrypted-domain fixture corpus`, `encrypted-domain fixture corpus` |
+| INV-CSV-011 | CSV | Rollback soft-deletes imported transactions but leaves Tags/Cards. | Import rollback | shared_enforcement | Import run | Rolled-back state | Partial run | data_integrity | high | `encrypted-domain fixture corpus`, `budget-frontend/lib/privacy/encrypted-authority/import-operations.ts` |
 | INV-CSV-012 | CSV | Export filters rows and escapes spreadsheet formula prefixes. | Export service | client_domain_authoritative | Rows/filter | Safe CSV | Formula-looking text | security | high | `encrypted-domain fixture corpus` |
 
 ## Invariant classification and future use

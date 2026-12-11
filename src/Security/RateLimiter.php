@@ -19,7 +19,7 @@ final class RateLimiter
             return;
         }
 
-        $storeDir = $this->storagePath();
+        $storeDir = $this->storageDirectory();
         if (!is_dir($storeDir) && !mkdir($storeDir, 0775, true) && !is_dir($storeDir)) {
             throw new HttpException(500, 'INTERNAL_ERROR', 'Could not initialize rate limiter storage');
         }
@@ -88,7 +88,8 @@ final class RateLimiter
         return $minutes === 1 ? '1 minute' : $minutes . ' minutes';
     }
 
-    private function storagePath(): string
+    /** Where throttle state lives (RATE_LIMIT_STORAGE_PATH); also used by ProxyTrustMonitor. */
+    public function storageDirectory(): string
     {
         $relative = trim((string) $this->config->get('RATE_LIMIT_STORAGE_PATH', 'storage/rate-limit'));
         $root = dirname(__DIR__, 2);

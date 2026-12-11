@@ -11,6 +11,8 @@ use App\Http\Request;
 use App\Http\Response;
 use App\Http\Router;
 use App\Http\SecurityHeaders;
+use App\Monitoring\ProxyTrustMonitor;
+use App\Monitoring\StructuredLogger;
 use App\Security\RateLimiter;
 use App\Support\ContextIconKeys;
 use App\Support\Str;
@@ -162,6 +164,92 @@ foreach (['', 'short-secret'] as $weakSecret) {
         $assert($origin->clientIp($fromProxy($weakSecret, [RequestOrigin::CLIENT_IP_HEADER => '203.0.113.9'])) === '198.51.100.7', 'weak or unset proxy secret disables proxy trust');
     });
 }
+
+// Proxy secret status: the one judgement used for trust and for misconfiguration reports.
+$withEnv(['TRUSTED_PROXY_SECRET' => $proxySecret], static function (Config $config) use ($assert, $requestWith, $fromProxy, $proxySecret): void {
+    $origin = new RequestOrigin($config);
+    $assert($origin->proxySecretStatus($requestWith([])) === RequestOrigin::PROXY_ABSENT, 'no secret header is absent');
+    $assert($origin->proxySecretStatus($fromProxy('')) === RequestOrigin::PROXY_ABSENT, 'empty secret header is absent');
+    $assert($origin->proxySecretStatus($fromProxy($proxySecret)) === RequestOrigin::PROXY_TRUSTED, 'matching secret is trusted');
+    $assert($origin->proxySecretStatus($fromProxy('wrong-secret')) === RequestOrigin::PROXY_REJECTED_MISMATCH, 'wrong secret is a mismatch');
+});
+foreach (['', 'short-secret'] as $weakSecret) {
+    $withEnv(['TRUSTED_PROXY_SECRET' => $weakSecret], static function (Config $config) use ($assert, $requestWith, $fromProxy, $proxySecret): void {
+        $origin = new RequestOrigin($config);
+        $assert($origin->proxySecretStatus($fromProxy($proxySecret)) === RequestOrigin::PROXY_REJECTED_BACKEND_UNSET, 'secret sent to a backend without a usable secret is reported as unset');
+        $assert($origin->proxySecretStatus($requestWith([])) === RequestOrigin::PROXY_ABSENT, 'no header stays absent when the backend secret is unset');
+    });
+}
+
+// Proxy trust monitor: a rejected proxy secret is logged (throttled), never silently ignored.
+$monitorDir = sys_get_temp_dir() . '/budget-proxy-monitor-test-' . bin2hex(random_bytes(6));
+$monitorLog = $monitorDir . '.log';
+$previousErrorLog = ini_set('error_log', $monitorLog);
+$monitorEntries = static function () use ($monitorLog): array {
+    $entries = [];
+    foreach ((is_file($monitorLog) ? file($monitorLog, FILE_IGNORE_NEW_LINES) : false) ?: [] as $line) {
+        $json = strstr($line, '{');
+        $entry = $json === false ? null : json_decode($json, true);
+        if (is_array($entry) && ($entry['event'] ?? null) === ProxyTrustMonitor::EVENT) $entries[] = $entry;
+    }
+    return $entries;
+};
+$monitorFor = static fn (Config $config, string $stateDir): ProxyTrustMonitor => new ProxyTrustMonitor(new RequestOrigin($config), new StructuredLogger($config), $stateDir);
+$proxied = static fn (string $secret, string $requestId): Request => new Request('GET', '/api/v1/me', '', [], [], [], [], [RequestOrigin::SECRET_HEADER => $secret, 'X-Request-ID' => $requestId]);
+
+$withEnv(['TRUSTED_PROXY_SECRET' => $proxySecret], static function (Config $config) use ($assert, $monitorEntries, $monitorFor, $proxied, $requestWith, $proxySecret, $monitorDir, $monitorLog): void {
+    $monitor = $monitorFor($config, $monitorDir);
+    $monitor->check($requestWith([]));
+    $monitor->check($proxied($proxySecret, 'trace-proxy-ok'));
+    $assert($monitorEntries() === [], 'absent or valid proxy secret is not logged');
+
+    $wrong = 'wrong-proxy-secret-value-0123456789';
+    $monitor->check($proxied($wrong, 'trace-proxy-mismatch-1'));
+    $monitor->check($proxied($wrong, 'trace-proxy-mismatch-2'));
+    $entries = $monitorEntries();
+    $assert(count($entries) === 1, 'repeated mismatches within the interval are logged once, got ' . count($entries));
+    $entry = $entries[0];
+    $assert($entry['level'] === 'warning' && $entry['context']['result'] === RequestOrigin::PROXY_REJECTED_MISMATCH, 'mismatch is logged as a warning with its reason');
+    $assert($entry['context']['request_id'] === 'trace-proxy-mismatch-1' && $entry['context']['path'] === '/api/v1/me' && $entry['context']['method'] === 'GET', 'mismatch log carries request ID, method and path');
+    $assert($entry['message'] !== '[operational message omitted]' && str_contains($entry['message'], 'REMOTE_ADDR'), 'mismatch log message survives the operational filter: ' . $entry['message']);
+    $raw = (string) file_get_contents($monitorLog);
+    $assert(!str_contains($raw, $wrong) && !str_contains($raw, $proxySecret), 'neither the presented nor the expected secret is logged');
+
+    // An expired stamp allows the next report.
+    file_put_contents($monitorDir . '/proxy-secret-rejected-' . RequestOrigin::PROXY_REJECTED_MISMATCH . '.stamp', (string) (time() - ProxyTrustMonitor::LOG_INTERVAL_SECONDS - 1));
+    $monitor->check($proxied($wrong, 'trace-proxy-mismatch-3'));
+    $assert(count($monitorEntries()) === 2, 'mismatch is logged again once the interval has passed');
+
+    // State that can't be stored must not hide the warning.
+    $blocked = $monitorFor($config, $monitorLog . '/not-a-directory');
+    $blocked->check($proxied($wrong, 'trace-proxy-mismatch-4'));
+    $assert(count($monitorEntries()) === 3, 'unwritable throttle state still logs the mismatch');
+});
+
+$withEnv(['TRUSTED_PROXY_SECRET' => ''], static function (Config $config) use ($assert, $monitorEntries, $monitorFor, $proxied, $proxySecret, $monitorDir): void {
+    $monitorFor($config, $monitorDir)->check($proxied($proxySecret, 'trace-proxy-unset'));
+    $entries = $monitorEntries();
+    $last = end($entries);
+    $assert(count($entries) === 4 && $last['context']['result'] === RequestOrigin::PROXY_REJECTED_BACKEND_UNSET, 'unset backend secret is reported separately from the mismatch throttle');
+});
+
+// Wired into App::serve for every request, including probes that never build the app.
+$withEnv(['TRUSTED_PROXY_SECRET' => $proxySecret, 'RATE_LIMIT_STORAGE_PATH' => $monitorDir . '/served'], static function () use ($assert, $monitorEntries): void {
+    $serveProbe = static fn (array $headers): Response => App::serve(new Request('GET', '/api/v1/health', '', [], [], [], [], $headers));
+    $assert($serveProbe(['X-Request-ID' => 'trace-proxy-served-none'])->status === 200, 'probe without proxy header still answers');
+    $assert(count($monitorEntries()) === 4, 'probe without proxy header is not logged');
+    $assert($serveProbe([RequestOrigin::SECRET_HEADER => 'wrong-proxy-secret-value-0123456789', 'X-Request-ID' => 'trace-proxy-served'])->status === 200, 'probe with a rejected proxy secret still answers');
+    $entries = $monitorEntries();
+    $last = end($entries);
+    $assert(count($entries) === 5 && $last['context']['request_id'] === 'trace-proxy-served', 'App::serve reports a rejected proxy secret');
+});
+
+ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
+foreach ([$monitorDir . '/served', $monitorDir] as $dir) {
+    array_map('unlink', glob($dir . '/*') ?: []);
+    @rmdir($dir);
+}
+@unlink($monitorLog);
 
 // Regression: rotating spoofed forwarding headers on direct requests must not reset the auth rate limit.
 $rateLimitDir = sys_get_temp_dir() . '/budget-rate-limit-test-' . bin2hex(random_bytes(6));

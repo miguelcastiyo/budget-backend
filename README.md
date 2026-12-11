@@ -126,6 +126,16 @@ Rate limiting, audit logs and session records all identify the client through
 - Generate the secret with `openssl rand -hex 32` and set the same value as
   `TRUSTED_PROXY_SECRET` in the backend environment and in the Vercel project
   (server-only, never `NEXT_PUBLIC_`). Rotate by updating both.
+- The proxy sends trust headers only when running on Vercel, because Vercel's
+  edge sets the client IP headers it reads. Locally, the backend sees the
+  Next.js server's address.
+- A rejected secret never fails the request. It falls back to `REMOTE_ADDR`
+  and is logged as `proxy_secret_rejected` (throttled; see
+  [docs/operations.md](docs/operations.md#monitoring)).
+- To check production, sign in on a phone over cellular, then look at the newest
+  `user_sessions.ip_address` (or the sign-in entry from
+  `GET /api/v1/me/audit-logs`). It should be the phone's public IP, not an AWS
+  address. The backend logs should have no `proxy_secret_rejected` lines.
 
 Configure WebAuthn (Quick Unlock and passkey sign-in) explicitly:
 ```bash
