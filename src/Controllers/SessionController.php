@@ -110,33 +110,13 @@ final class SessionController
             throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
         }
 
+        // This Google subject is linked to no account (linked subjects signed in
+        // above). An existing account for the email must sign in with its own
+        // methods and link Google from settings; an invite never links it here.
         $existingByEmail = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
         $existingByEmail->execute([':email' => strtolower((string) $googleIdentity['email'])]);
-        $row = $existingByEmail->fetch();
-        if ($row) {
-            if (!$this->methods->hasExternalProvider((int) $row['id'], 'google')) {
-                throw new HttpException(409, 'CONFLICT', 'An account already exists for this email');
-            }
-
-            $this->syncGoogleAvatarUrl((int) $row['id'], $googleAvatarUrl);
-            $this->invitations->markAccepted((int) $invitation['id'], (int) $row['id']);
-            $this->audit->record(
-                $request,
-                (int) $row['id'],
-                'session',
-                'invitation.accepted',
-                'invitation',
-                (string) $invitation['invite_id'],
-                [
-                    'accepted_user_id' => (string) $row['id'],
-                    'email' => strtolower((string) $googleIdentity['email']),
-                    'role' => (string) $invitation['role'],
-                    'auth_method' => 'google',
-                    'existing_user' => true,
-                ]
-            );
-            $session = $this->sessions->create((int) $row['id'], $clientType, $request);
-            return $this->sessions->respond((int) $row['id'], $session, $clientType);
+        if ($existingByEmail->fetch()) {
+            throw new HttpException(409, 'CONFLICT', 'An account already exists for this email');
         }
 
         $this->pdo->beginTransaction();

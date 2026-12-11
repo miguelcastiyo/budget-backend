@@ -1,0 +1,162 @@
+<?php
+
+declare(strict_types=1);
+
+// Google sign-in through the real GoogleTokenVerifier (self-signed test
+// certificate in a temporary certificate cache): linked sign-in, invite-based
+// sign-up, and the existing-account conflict that used to crash with a 500.
+
+if (getenv('PRIVACY_PARITY_TEST') !== '1') {
+    fwrite(STDOUT, "Skipping Google sign-in test: set PRIVACY_PARITY_TEST=1\n");
+    exit(0);
+}
+
+$dsn = (string) getenv('DB_DSN');
+if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($match[1], '_privacy_parity_test')) {
+    fwrite(STDERR, "DB_DSN must point to the dedicated *_privacy_parity_test database\n");
+    exit(2);
+}
+
+require __DIR__ . '/../src/bootstrap.php';
+
+use App\Auth\AuthIdentityRepository;
+use App\Auth\AuthService;
+use App\Auth\GoogleTokenVerifier;
+use App\Auth\InvitationRepository;
+use App\Auth\PasswordCredentialRepository;
+use App\Auth\SessionIssuer;
+use App\Controllers\SessionController;
+use App\Core\Config;
+use App\Http\HttpException;
+use App\Http\Request;
+use App\Security\AuditLogger;
+use App\Support\Str;
+
+// Test-only Google signing key, served to the verifier through its certificate cache.
+$tmp = sys_get_temp_dir() . '/budget-google-signin-' . bin2hex(random_bytes(6));
+mkdir($tmp, 0700, true);
+$signingKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+$certificate = openssl_csr_sign(openssl_csr_new(['commonName' => 'budget-google-test'], $signingKey, ['digest_alg' => 'sha256']), null, $signingKey, 1, ['digest_alg' => 'sha256']);
+openssl_x509_export($certificate, $certificatePem);
+file_put_contents($tmp . '/certs.json', json_encode(['fetched_at' => time(), 'expires_at' => time() + 3600, 'certs' => ['test-kid' => $certificatePem]], JSON_UNESCAPED_SLASHES));
+putenv('GOOGLE_CLIENT_IDS=test-client-id.apps.googleusercontent.com');
+putenv('GOOGLE_CERTS_CACHE_PATH=' . $tmp . '/certs.json');
+putenv('GOOGLE_CERTS_URL=http://127.0.0.1:9/certs');
+
+$pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+$pdo->exec("SET time_zone = '+00:00'");
+$config = Config::load(dirname(__DIR__));
+$suffix = bin2hex(random_bytes(5));
+$userIds = [];
+
+function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
+function b64url(string $bytes): string { return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '='); }
+function googleToken(OpenSSLAsymmetricKey $key, string $subject, string $email): string
+{
+    $header = b64url(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-kid']));
+    $payload = b64url(json_encode(['iss' => 'https://accounts.google.com', 'aud' => 'test-client-id.apps.googleusercontent.com', 'sub' => $subject, 'email' => $email, 'email_verified' => true, 'iat' => time(), 'exp' => time() + 600]));
+    openssl_sign($header . '.' . $payload, $signature, $key, OPENSSL_ALGO_SHA256);
+    return $header . '.' . $payload . '.' . b64url($signature);
+}
+function signIn(SessionController $controller, string $token, string $inviteToken = ''): App\Http\Response
+{
+    $body = ['google_id_token' => $token, 'client_type' => 'web'] + ($inviteToken !== '' ? ['invite_token' => $inviteToken] : []);
+    return $controller->googleSignIn(new Request('POST', '/api/v1/auth/sessions/google', (string) json_encode($body), [], [], [], [], ['User-Agent' => 'google-signin-test']));
+}
+function fails(callable $fn, int $status, string $code, string $context): void
+{
+    try { $fn(); } catch (HttpException $e) {
+        check($e->status === $status && $e->errorCode === $code, "{$context}: expected {$status} {$code}, got {$e->status} {$e->errorCode}");
+        return;
+    }
+    throw new RuntimeException("{$context}: expected {$status} {$code}, but it succeeded");
+}
+function createUser(PDO $pdo, string $email, string $role = 'member'): int
+{
+    $pdo->prepare("INSERT INTO users (email, display_name, email_verified, role, is_active, financial_privacy_state) VALUES (:email, 'Google Test', 1, :role, 1, 'encrypted')")->execute([':email' => $email, ':role' => $role]);
+    return (int) $pdo->lastInsertId();
+}
+function invite(PDO $pdo, int $inviterId, string $email): string
+{
+    $token = Str::randomHex(24);
+    $pdo->prepare("INSERT INTO invitations (invite_id, invite_token_hash, invitee_name, email, role, invited_by_user_id, email_subject, email_body, expires_at) VALUES (:invite_id, :hash, 'Invitee', :email, 'member', :inviter, 'Join', 'Join Budget', DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 DAY))")
+        ->execute([':invite_id' => Str::randomId('inv'), ':hash' => Str::hashSha256($token), ':email' => $email, ':inviter' => $inviterId]);
+    return $token;
+}
+function inviteStatus(PDO $pdo, string $token): string
+{
+    $stmt = $pdo->prepare('SELECT status FROM invitations WHERE invite_token_hash = :hash');
+    $stmt->execute([':hash' => Str::hashSha256($token)]);
+    return (string) $stmt->fetchColumn();
+}
+function sessionCount(PDO $pdo, int $userId): int
+{
+    $stmt = $pdo->prepare('SELECT COUNT(*) FROM user_sessions WHERE user_id = :id');
+    $stmt->execute([':id' => $userId]);
+    return (int) $stmt->fetchColumn();
+}
+
+$controller = new SessionController($pdo, new AuthService($pdo, $config), new GoogleTokenVerifier($config), new AuditLogger($pdo), new AuthIdentityRepository($pdo), new PasswordCredentialRepository($pdo), new InvitationRepository($pdo), new SessionIssuer($pdo, $config));
+$identities = new AuthIdentityRepository($pdo);
+
+try {
+    $inviter = createUser($pdo, "google-inviter-{$suffix}@example.test", 'admin'); $userIds[] = $inviter;
+
+    // 1. A linked Google identity signs in.
+    $linkedEmail = "google-linked-{$suffix}@example.test";
+    $linked = createUser($pdo, $linkedEmail); $userIds[] = $linked;
+    $identities->createGoogle($linked, "sub-linked-{$suffix}", $linkedEmail, true);
+    $response = signIn($controller, googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail));
+    check($response->status === 200 && str_starts_with($response->headers['Set-Cookie'] ?? '', 'sid='), 'linked Google sign-in failed');
+    check(json_decode($response->body, true)['user']['id'] === (string) $linked, 'linked sign-in returned the wrong user');
+
+    // 2. An unlinked Google account without an invite is rejected.
+    fails(fn() => signIn($controller, googleToken($signingKey, "sub-stranger-{$suffix}", "google-stranger-{$suffix}@example.test")), 401, 'UNAUTHENTICATED', 'unlinked Google account without invite');
+
+    // 3. Regression: an invite for an email that already has an account (here with
+    //    Google linked under a different subject) is a conflict, not a crash, and
+    //    never signs the unlinked Google account into that account.
+    $existingInvite = invite($pdo, $inviter, $linkedEmail);
+    $sessionsBefore = sessionCount($pdo, $linked);
+    fails(fn() => signIn($controller, googleToken($signingKey, "sub-other-{$suffix}", $linkedEmail), $existingInvite), 409, 'CONFLICT', 'invite for an existing Google account');
+    check(sessionCount($pdo, $linked) === $sessionsBefore, 'conflicting invite created a session for the existing account');
+    check(inviteStatus($pdo, $existingInvite) === 'pending', 'conflicting invite was marked accepted');
+    check($identities->findByProviderSubject('google', "sub-other-{$suffix}") === false, 'unlinked Google subject was linked');
+
+    // 4. Same for an existing password-only account.
+    $passwordEmail = "google-password-{$suffix}@example.test";
+    $passwordUser = createUser($pdo, $passwordEmail); $userIds[] = $passwordUser;
+    $passwordInvite = invite($pdo, $inviter, $passwordEmail);
+    fails(fn() => signIn($controller, googleToken($signingKey, "sub-password-{$suffix}", $passwordEmail), $passwordInvite), 409, 'CONFLICT', 'invite for an existing password account');
+    check(sessionCount($pdo, $passwordUser) === 0, 'conflicting invite signed in the password account');
+
+    // 5. The Google email must match the invite email.
+    $mismatchInvite = invite($pdo, $inviter, "google-invited-{$suffix}@example.test");
+    fails(fn() => signIn($controller, googleToken($signingKey, "sub-mismatch-{$suffix}", "google-someone-else-{$suffix}@example.test"), $mismatchInvite), 409, 'CONFLICT', 'invite email mismatch');
+
+    // 6. An invite for a new email creates the account, links Google, accepts the invite, and signs in.
+    $newEmail = "google-new-{$suffix}@example.test";
+    $newInvite = invite($pdo, $inviter, $newEmail);
+    $created = signIn($controller, googleToken($signingKey, "sub-new-{$suffix}", $newEmail), $newInvite);
+    $createdBody = json_decode($created->body, true);
+    $newUser = (int) $createdBody['user']['id']; $userIds[] = $newUser;
+    check($created->status === 201 && $createdBody['user']['email'] === $newEmail, 'invite sign-up did not create the account');
+    check(($identities->findByProviderSubject('google', "sub-new-{$suffix}")['user_id'] ?? null) == $newUser, 'invite sign-up did not link Google');
+    check(inviteStatus($pdo, $newInvite) === 'accepted' && sessionCount($pdo, $newUser) === 1, 'invite not accepted or no session issued');
+
+    // 7. A linked identity on a deactivated account cannot sign in.
+    $pdo->prepare('UPDATE users SET is_active = 0 WHERE id = :id')->execute([':id' => $linked]);
+    fails(fn() => signIn($controller, googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail)), 401, 'UNAUTHENTICATED', 'inactive linked account');
+
+    echo "Google sign-in tests passed\n";
+} finally {
+    $pdo->prepare('DELETE FROM invitations WHERE invited_by_user_id = :id')->execute([':id' => $inviter ?? 0]);
+    foreach (array_reverse($userIds) as $id) {
+        foreach (['audit_logs' => 'actor_user_id', 'auth_identities' => 'user_id', 'user_sessions' => 'user_id', 'password_credentials' => 'user_id'] as $table => $column) {
+            $pdo->prepare("DELETE FROM {$table} WHERE {$column} = :id")->execute([':id' => $id]);
+        }
+        $pdo->prepare('DELETE FROM users WHERE id = :id')->execute([':id' => $id]);
+    }
+    @unlink($tmp . '/certs.json');
+    @rmdir($tmp);
+}

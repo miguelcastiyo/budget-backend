@@ -49,6 +49,7 @@ php scripts/test_session_reauthentication.php
 php scripts/test_session_sliding_expiry.php
 php scripts/test_vault_unlock_grace.php
 php scripts/test_passkeys.php
+php scripts/test_google_sign_in.php
 php scripts/check_privacy_parity_fixtures.php
 ```
 

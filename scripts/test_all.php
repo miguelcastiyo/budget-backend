@@ -12,6 +12,7 @@ $scripts = [
     'scripts/test_session_sliding_expiry.php',
     'scripts/test_vault_unlock_grace.php',
     'scripts/test_passkeys.php',
+    'scripts/test_google_sign_in.php',
     'scripts/smoke_google_verifier.php',
     'scripts/test_privacy_parity.php',
     'scripts/test_privacy_operational_boundaries.php',

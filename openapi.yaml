@@ -486,6 +486,12 @@ paths:
     post:
       tags: [Auth]
       summary: Sign in with Google
+      description: >-
+        Signs in the account linked to this Google subject. With an
+        invite_token and an unlinked Google account, creates the invited
+        account (201). If an account already exists for the Google email, the
+        response is 409 CONFLICT: that account signs in with its own methods
+        and links Google from settings.
       security: []
       requestBody:
         required: true
@@ -505,16 +511,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AuthSessionResponse'
+        '201':
+          description: Invited account created and signed in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
         '401':
           $ref: '#/components/responses/UnauthorizedError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
 
   /auth/sessions/reauth:
     post:
       tags: [Auth]
-      summary: Reauthenticate and rotate the current session
-      description: Verifies the current account credentials, revokes the current session, and issues a replacement session for the same device and client type.
+      summary: Re-verify the account on the current session
+      description: >-
+        Verifies the account's password, Google account, or passkey and
+        refreshes the current session's recent-authentication time, which
+        sensitive changes require (RECENT_AUTH_WINDOW_SECONDS, default 900).
+        The session is not rotated and no cookie is set.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       requestBody:
         required: true
@@ -541,16 +559,14 @@ paths:
                     credential: {$ref: '#/components/schemas/WebAuthnCredentialJson'}
       responses:
         '200':
-          description: Reauthenticated and session rotated
-          headers:
-            Set-Cookie:
-              schema:
-                type: string
-              description: Set for web sessions
+          description: Account re-verified
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AuthSessionResponse'
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [reauthenticated]}
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
