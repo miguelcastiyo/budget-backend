@@ -49,7 +49,7 @@ function rawRequest(string $method, string $fullPath, ?array $body = null, strin
     $bodyText = substr($response, $headerSize);
     $json = $bodyText === '' ? [] : json_decode($bodyText, true, 512, JSON_THROW_ON_ERROR);
     preg_match('/^Set-Cookie:\s*(sid=[^;]+)/mi', $headersText, $matches);
-    return [$status, $json, $matches[1] ?? ''];
+    return [$status, $json, $matches[1] ?? '', $headersText];
 }
 function expectStatus(array $response, int $status, string $context): void {
     check($response[0] === $status, $context . ': expected HTTP ' . $status . ', got ' . $response[0] . ' ' . json_encode($response[1]));
@@ -147,7 +147,11 @@ try {
     $isolated = request('GET', '/me/encrypted-records/' . $recordId, null, $other[2]);
     expectStatus($isolated, 404, 'cross-account record access');
     check(($isolated[1]['error']['code'] ?? '') === 'ENCRYPTED_RECORD_NOT_FOUND', 'unexpected isolation response');
-    expectStatus(request('DELETE', '/auth/sessions/current', null, $cookie, $csrf), 204, 'logout');
+    // Age the session so sign-out also triggers sliding renewal: the clearing cookie must still win.
+    $pdo->prepare('UPDATE user_sessions SET last_seen_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR) WHERE session_id = ?')->execute([explode('.', substr($cookie, strlen('sid=')), 2)[0]]);
+    $logout = request('DELETE', '/auth/sessions/current', null, $cookie, $csrf);
+    expectStatus($logout, 204, 'logout');
+    check(preg_match('/^Set-Cookie:\s*sid=;[^\r\n]*Max-Age=0/mi', $logout[3]) === 1, 'logout did not clear the session cookie');
     expectStatus(request('GET', '/me/vault', null, $cookie), 401, 'revoked session');
     echo "HTTP encrypted records and account isolation passed\n";
 
@@ -213,6 +217,22 @@ try {
         expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $newCsrf), 200, "back-to-back reauth #{$i}");
     }
     expectStatus(request('GET', '/auth/sessions/current'), 401, 'anonymous CSRF refresh');
+
+    // Sliding expiry: once the last-seen interval has passed, an authenticated
+    // request extends the session and re-sends the same cookie with a fresh Max-Age.
+    $inviteeSessionId = explode('.', substr($inviteeCookie, strlen('sid=')), 2)[0];
+    $age = $pdo->prepare('UPDATE user_sessions SET last_seen_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR), expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 HOUR) WHERE session_id = ?');
+    $age->execute([$inviteeSessionId]);
+    $renewed = request('GET', '/me', null, $inviteeCookie);
+    expectStatus($renewed, 200, 'request that renews the session');
+    check($renewed[2] === $inviteeCookie, 'renewed session did not re-send the same session cookie');
+    check(preg_match('/^Set-Cookie:\s*sid=[^\r\n]*;\s*HttpOnly;\s*SameSite=Lax;\s*Max-Age=(\d+)/mi', $renewed[3], $maxAge) === 1 && abs((int) $maxAge[1] - 168 * 3600) <= 5, 'renewed cookie Max-Age is not a full TTL');
+    check(preg_match('/^Cache-Control:\s*no-store/mi', $renewed[3]) === 1, 'response that renews the session cookie is cacheable');
+    $expiry = $pdo->prepare('SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), expires_at) FROM user_sessions WHERE session_id = ?');
+    $expiry->execute([$inviteeSessionId]);
+    check(abs((int) $expiry->fetchColumn() - 168 * 3600) <= 5, 'session expiry was not extended in the database');
+    $notRenewed = request('GET', '/me', null, $inviteeCookie);
+    check($notRenewed[2] === '', 'session cookie re-sent inside the last-seen interval');
     echo "HTTP session maintenance passed\n";
 
     // 6. Password reset: request, confirm, old password stops working.

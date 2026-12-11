@@ -62,6 +62,8 @@ jobs:
           php scripts/test_vault_initialization_concurrency.php
           php scripts/test_encrypted_record_substrate.php
           php scripts/test_encrypted_record_batch.php
+          php scripts/test_encrypted_record_sync_compaction.php
           php scripts/test_encrypted_by_default_lifecycle.php
           php scripts/test_session_reauthentication.php
+          php scripts/test_session_sliding_expiry.php
           php scripts/test_all.php

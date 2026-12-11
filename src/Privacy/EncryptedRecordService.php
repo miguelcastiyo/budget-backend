@@ -137,19 +137,35 @@ final class EncryptedRecordService
         }
     }
 
-    /** @return array<string,mixed> */
+    /**
+     * Compacted sync: each changed record once, at its latest revision.
+     *
+     * A sync from cursor 0 is a full snapshot for a client holding no records,
+     * so tombstones are omitted from that first page. Later pages and
+     * incremental syncs include tombstones, because the client may hold the
+     * deleted record.
+     *
+     * @return array<string,mixed>
+     */
     public function sync(AuthContext $auth, mixed $after, mixed $limit): array
     {
         $userId = $this->guard($auth);
         $cursor = $this->cursor($after);
         $pageSize = $this->limit($limit);
         $this->records->ensureSyncState($userId);
-        if ($cursor > $this->records->currentSyncSequence($userId)) throw new HttpException(422, 'ENCRYPTED_SYNC_CURSOR_INVALID', 'Sync cursor is invalid');
-        $rows = $this->records->syncAfter($userId, $cursor, $pageSize + 1);
+        // Read before the page query. Sequences are allocated under a row lock
+        // held until commit, so every record at or below this value is
+        // already committed and visible to the page query.
+        $current = $this->records->currentSyncSequence($userId);
+        if ($cursor > $current) throw new HttpException(422, 'ENCRYPTED_SYNC_CURSOR_INVALID', 'Sync cursor is invalid');
+        $rows = $this->records->syncAfter($userId, $cursor, $pageSize + 1, $cursor > 0);
         $hasMore = count($rows) > $pageSize;
         if ($hasMore) array_pop($rows);
         $changes = array_map(fn(array $row): array => $this->output($row), $rows);
-        $nextCursor = $rows === [] ? $cursor : (int) $rows[array_key_last($rows)]['sync_sequence'];
+        $lastSequence = $rows === [] ? $cursor : (int) $rows[array_key_last($rows)]['sync_sequence'];
+        // On the final page, advance to the current sequence so the cursor
+        // moves past omitted tombstones and superseded revisions.
+        $nextCursor = $hasMore ? $lastSequence : max($lastSequence, $current);
         return ['changes' => $changes, 'next_cursor' => (string) $nextCursor, 'has_more' => $hasMore];
     }
 

@@ -104,13 +104,16 @@ final class SessionIssuer
             return Response::json($body, $statusCode);
         }
 
-        $cookie = sprintf(
-            'sid=%s; %s; Max-Age=%d',
-            $session['token'],
-            $this->sessionCookieAttributes(),
-            $this->config->getInt('SESSION_TTL_HOURS', 168) * 3600
+        return $response->withHeader(
+            'Set-Cookie',
+            $this->sessionCookieHeader($session['token'], $this->config->getInt('SESSION_TTL_HOURS', 168) * 3600)
         );
-        return $response->withHeader('Set-Cookie', $cookie);
+    }
+
+    /** Set-Cookie value for the web session cookie; also used to re-send it when a session is extended. */
+    public function sessionCookieHeader(string $token, int $maxAgeSeconds): string
+    {
+        return sprintf('sid=%s; %s; Max-Age=%d', $token, $this->sessionCookieAttributes(), $maxAgeSeconds);
     }
 
     public function clearCookieHeader(): string

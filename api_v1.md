@@ -96,7 +96,7 @@ Phase 3 adds session-authenticated `POST /api/v1/me/encrypted-records`, `GET/PUT
 
 The visible envelope metadata is limited to the opaque `vault_id` and `record_id`, envelope version `1`, record revision, Base64URL AES-GCM IV/ciphertext, deletion state, and a per-user monotonic sync sequence. The backend never decrypts, searches, validates, logs, or interprets financial meaning. Ciphertext is stored as binary with a 262,144-byte maximum and may reveal approximate plaintext size.
 
-Updates require `expected_revision` and an envelope revision exactly one higher. Stale writes return `ENCRYPTED_RECORD_REVISION_CONFLICT`; exact mutation retries are idempotent. Deletes create retained sync-visible tombstones, and record IDs are never reusable. Sync uses `after` plus bounded cursor pagination; omitted/zero `after` performs a full retained-history sync.
+Updates require `expected_revision` and an envelope revision exactly one higher. Stale writes return `ENCRYPTED_RECORD_REVISION_CONFLICT`; exact mutation retries are idempotent. Deletes create retained sync-visible tombstones, and record IDs are never reusable. Sync uses `after` plus bounded cursor pagination and is compacted: each record changed after the cursor is returned once at its latest revision. Omitted/zero `after` returns a snapshot of live records for a client starting from empty state (tombstones omitted from that first page); clients must replace, not merge, local state when syncing from `0`. On the final page `next_cursor` advances to the account's current sequence.
 
 ### Goals
 - Invite-only access, no public sign-up.

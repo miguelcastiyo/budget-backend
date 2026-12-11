@@ -1,0 +1,122 @@
+<?php
+
+declare(strict_types=1);
+
+// Compacted encrypted-record sync: each changed record once at its latest
+// revision, no tombstones on a full sync from cursor 0, and correct results
+// when records change while a client pages through the feed.
+
+use App\Auth\AuthContext;
+use App\Http\HttpException;
+use App\Privacy\EncryptedRecordRepository;
+use App\Privacy\EncryptedRecordService;
+use App\Privacy\FinancialPrivacyState;
+use App\Privacy\FinancialPrivacyStateService;
+use App\Privacy\VaultCryptoProfile;
+use App\Privacy\VaultRepository;
+use App\Security\AuditLogger;
+
+if (getenv('PRIVACY_PARITY_TEST') !== '1') { fwrite(STDERR, "Refusing sync compaction test: set PRIVACY_PARITY_TEST=1\n"); exit(2); }
+$dsn = (string) getenv('DB_DSN');
+if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($match[1], '_privacy_parity_test')) { fwrite(STDERR, "DB_DSN must point to the dedicated *_privacy_parity_test database\n"); exit(2); }
+require __DIR__ . '/../src/bootstrap.php';
+$pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$suffix = bin2hex(random_bytes(6));
+$vaultId = 'vault_' . $suffix;
+$pdo->prepare("INSERT INTO users (email, display_name, email_verified, role, is_active, financial_privacy_state) VALUES (:email, 'Sync Compaction Test', 1, 'member', 1, 'vault_setup_required')")->execute([':email' => 'sync-compaction-' . $suffix . '@example.test']);
+$userId = (int) $pdo->lastInsertId();
+$pdo->prepare('INSERT INTO password_credentials (user_id, password_hash) VALUES (:user_id, :password_hash)')->execute([':user_id' => $userId, ':password_hash' => password_hash('sync-compaction-test-only', PASSWORD_DEFAULT)]);
+
+function b64(string $bytes): string { return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '='); }
+function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
+function mutationKey(): string { static $n = 0; return 'mut_' . str_pad((string) ++$n, 18, '0', STR_PAD_LEFT); }
+/** @return list<string> "record_id@revision" (or "record_id@deleted") in feed order */
+function summarize(array $page): array { return array_map(fn(array $c): string => $c['record_id'] . '@' . ($c['deleted'] ? 'deleted' : $c['record_revision']), $page['changes']); }
+
+try {
+    $vaults = new VaultRepository($pdo);
+    $vaults->create($userId, $vaultId, [
+        'crypto_profile_version' => 1, 'passphrase_kdf' => 'PBKDF2', 'passphrase_kdf_hash' => 'SHA-256', 'passphrase_kdf_iterations' => VaultCryptoProfile::KDF_ITERATIONS,
+        'passphrase_wrap_algorithm' => 'AES-KW', 'passphrase_kdf_salt' => str_repeat('s', 32), 'passphrase_wrapped_vault_key' => str_repeat('p', 40),
+        'recovery_wrap_algorithm' => 'AES-KW', 'recovery_wrapped_vault_key' => str_repeat('r', 40),
+    ]);
+    (new FinancialPrivacyStateService($pdo))->transition($userId, FinancialPrivacyState::ENCRYPTED);
+    $service = new EncryptedRecordService($pdo, new EncryptedRecordRepository($pdo), $vaults, new FinancialPrivacyStateService($pdo), new AuditLogger($pdo));
+    $auth = new AuthContext(['id' => $userId, 'role' => 'member'], 'session', 'sync-compaction-' . $suffix);
+
+    $envelope = fn(string $recordId, int $revision): array => ['vault_id' => $vaultId, 'record_id' => $recordId, 'envelope_version' => 1, 'record_revision' => $revision, 'iv' => b64(random_bytes(12)), 'ciphertext' => b64(random_bytes(32))];
+    $create = fn(string $id) => $service->create($auth, ['envelope' => $envelope($id, 1), 'idempotency_key' => mutationKey()]);
+    $update = fn(string $id, int $from) => $service->update($auth, $id, ['expected_revision' => $from, 'envelope' => $envelope($id, $from + 1), 'idempotency_key' => mutationKey()]);
+    $delete = fn(string $id, int $from) => $service->delete($auth, $id, ['expected_revision' => $from, 'idempotency_key' => mutationKey()]);
+
+    // Empty account: a full sync is empty and stays at cursor 0.
+    $empty = $service->sync($auth, '0', 10);
+    check($empty['changes'] === [] && $empty['next_cursor'] === '0' && !$empty['has_more'], 'empty account sync incorrect');
+
+    $a = 'rec_compact_a_' . $suffix; $b = 'rec_compact_b_' . $suffix; $c = 'rec_compact_c_' . $suffix;
+    $create($a);      // seq 1
+    $create($b);      // seq 2
+    $create($c);      // seq 3
+    $update($a, 1);   // seq 4
+    $update($a, 2);   // seq 5
+    $delete($b, 1);   // seq 6
+
+    // Full sync: live records only, each once at its latest revision; cursor reaches the newest sequence.
+    $full = $service->sync($auth, '0', 100);
+    check(summarize($full) === ["{$c}@1", "{$a}@3"], 'full sync was not compacted: ' . json_encode(summarize($full)));
+    check($full['next_cursor'] === '6' && !$full['has_more'], 'full sync cursor did not advance past the omitted tombstone');
+    check(isset($full['changes'][1]['ciphertext'], $full['changes'][1]['iv']) && $full['changes'][1]['sync_sequence'] === '5', 'compacted change is missing its envelope');
+
+    // Incremental sync: records changed after the cursor, including tombstones; no superseded revisions.
+    $incremental = $service->sync($auth, '3', 100);
+    check(summarize($incremental) === ["{$a}@3", "{$b}@deleted"], 'incremental sync incorrect: ' . json_encode(summarize($incremental)));
+    check($incremental['next_cursor'] === '6', 'incremental sync cursor incorrect');
+    $upToDate = $service->sync($auth, '6', 100);
+    check($upToDate['changes'] === [] && $upToDate['next_cursor'] === '6' && !$upToDate['has_more'], 'up-to-date sync incorrect');
+
+    // Paging with writes between pages: the client converges on the latest state.
+    $client = [];
+    $apply = function (array $page) use (&$client): void { foreach ($page['changes'] as $change) { if ($change['deleted']) unset($client[$change['record_id']]); else $client[$change['record_id']] = $change['record_revision']; } };
+    $page = $service->sync($auth, '0', 1);
+    check(summarize($page) === ["{$c}@1"] && $page['has_more'] && $page['next_cursor'] === '3', 'first page incorrect');
+    $apply($page);
+    $update($c, 1);   // seq 7: already-delivered record changes; must be delivered again
+    $d = 'rec_compact_d_' . $suffix;
+    $create($d);      // seq 8
+    $delete($d, 1);   // seq 9: created and deleted mid-sync
+    $pages = 1;
+    while ($page['has_more']) {
+        $page = $service->sync($auth, $page['next_cursor'], 1);
+        $apply($page);
+        check(++$pages < 20, 'paging did not terminate');
+    }
+    ksort($client);
+    $expected = [$a => 3, $c => 2]; ksort($expected);
+    check($client === $expected, 'paged client state did not converge: ' . json_encode($client));
+    check($page['next_cursor'] === '9', 'final page cursor incorrect');
+
+    // When every record is deleted, a full sync is empty but the cursor still advances.
+    $delete($a, 3);   // seq 10
+    $delete($c, 2);   // seq 11
+    $allDeleted = $service->sync($auth, '0', 100);
+    check($allDeleted['changes'] === [] && $allDeleted['next_cursor'] === '11' && !$allDeleted['has_more'], 'all-deleted full sync incorrect');
+
+    // The append-only change log still records every mutation.
+    $log = $pdo->prepare('SELECT COUNT(*) FROM encrypted_record_changes WHERE user_id = :user_id');
+    $log->execute([':user_id' => $userId]);
+    check((int) $log->fetchColumn() === 11, 'change log no longer records every mutation');
+
+    // Cursor validation is unchanged.
+    try { $service->sync($auth, '12', 10); throw new RuntimeException('cursor ahead of the account was accepted'); }
+    catch (HttpException $e) { check($e->status === 422 && $e->errorCode === 'ENCRYPTED_SYNC_CURSOR_INVALID', 'unexpected cursor error'); }
+
+    echo "Encrypted record sync compaction tests passed\n";
+} finally {
+    $pdo->prepare('DELETE FROM audit_logs WHERE actor_user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM encrypted_record_changes WHERE user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM encrypted_financial_records WHERE user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM encrypted_record_sync_state WHERE user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM user_financial_vaults WHERE user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM password_credentials WHERE user_id = :id')->execute([':id' => $userId]);
+    $pdo->prepare('DELETE FROM users WHERE id = :id')->execute([':id' => $userId]);
+}

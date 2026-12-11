@@ -51,7 +51,9 @@ final class App
         private readonly RateLimiter $rateLimiter,
         private readonly ErrorReporter $errorReporter,
         private readonly RequestOrigin $requestOrigin,
-        private readonly SecurityHeaders $securityHeaders
+        private readonly SecurityHeaders $securityHeaders,
+        private readonly AuthService $auth,
+        private readonly SessionIssuer $sessionIssuer
     ) {
     }
 
@@ -202,7 +204,7 @@ final class App
 
         $add('GET', '/me/audit-logs', fn(Request $request) => $auditLogController->list($request));
 
-        return new self($router, $config, $rateLimiter, $errorReporter, $requestOrigin, new SecurityHeaders($requestOrigin));
+        return new self($router, $config, $rateLimiter, $errorReporter, $requestOrigin, new SecurityHeaders($requestOrigin), $auth, $sessionIssuer);
     }
 
     public function handle(Request $request): Response
@@ -228,7 +230,24 @@ final class App
             $response = self::internalErrorResponse($e, $this->config);
         }
 
-        return $this->securityHeaders->apply($request, $response);
+        return $this->securityHeaders->apply($request, $this->withRenewedSessionCookie($response));
+    }
+
+    /**
+     * When authentication extended a cookie session, re-send the cookie with
+     * the new lifetime so the browser keeps it as long as the server does.
+     * A response that already sets a cookie (sign-in, sign-out) wins.
+     */
+    private function withRenewedSessionCookie(Response $response): Response
+    {
+        $renewal = $this->auth->takeCookieRenewal();
+        if ($renewal === null || isset($response->headers['Set-Cookie'])) {
+            return $response;
+        }
+
+        return $response
+            ->withHeader('Set-Cookie', $this->sessionIssuer->sessionCookieHeader($renewal['token'], $renewal['max_age']))
+            ->withHeader('Cache-Control', 'no-store');
     }
 
     private function enforceRateLimits(Request $request): void

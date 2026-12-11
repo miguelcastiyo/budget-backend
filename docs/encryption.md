@@ -67,6 +67,16 @@ Every accepted mutation receives the next per-user sync sequence and appends
 an immutable change-log row. Deletes retain identity and revision as
 tombstones, but remove ciphertext.
 
+Sync is compacted. `GET /me/encrypted-records/sync` reads the current record
+rows, not the change log, so each record changed after the cursor appears once
+at its latest revision; superseded revisions are never replayed. A sync from
+cursor `0` is a full snapshot for a client holding no records and omits
+tombstones from that first page. Later pages and incremental syncs include
+tombstones. On the final page `next_cursor` advances to the account's current
+sequence. A record that changes while a client pages through the feed moves to
+a higher sequence and is delivered again. The change log remains the
+append-only history of every mutation.
+
 The batch endpoint accepts creates, updates, and tombstones under one
 idempotency key. It locks affected records, assigns sequences, writes the
 current row and change log atomically, and stores the result. A retry returns

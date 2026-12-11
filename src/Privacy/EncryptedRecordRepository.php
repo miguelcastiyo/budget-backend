@@ -88,10 +88,23 @@ final class EncryptedRecordRepository
         ]);
     }
 
-    /** @return list<array<string,mixed>> */
-    public function syncAfter(int $userId, int $cursor, int $limit): array
+    /**
+     * Compacted change feed: the current state of every record whose latest
+     * mutation is after the cursor, each record at most once. It is read from
+     * encrypted_financial_records, which holds each record's latest revision
+     * and sync_sequence, rather than replaying every revision from the
+     * append-only encrypted_record_changes log. A record that changes again
+     * while a client pages through the feed moves to a higher sequence and is
+     * delivered again on a later page.
+     *
+     * @return list<array<string,mixed>>
+     */
+    public function syncAfter(int $userId, int $cursor, int $limit, bool $includeTombstones = true): array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM encrypted_record_changes WHERE user_id = :user_id AND sync_sequence > :cursor ORDER BY sync_sequence ASC LIMIT :limit');
+        $sql = 'SELECT vault_id, record_id, envelope_version, record_revision, iv, ciphertext, sync_sequence, is_deleted FROM encrypted_financial_records WHERE user_id = :user_id AND sync_sequence > :cursor'
+            . ($includeTombstones ? '' : ' AND is_deleted = 0')
+            . ' ORDER BY sync_sequence ASC LIMIT :limit';
+        $stmt = $this->pdo->prepare($sql);
         $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
         $stmt->bindValue(':cursor', $cursor, PDO::PARAM_INT);
         $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);

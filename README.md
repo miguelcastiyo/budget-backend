@@ -43,6 +43,11 @@ have been removed. All endpoints are served under `/api/v1`.
 - Session header: `Authorization: Session <session_id.secret>`
 - Cookie-session writes (`POST`, `PUT`, `PATCH`, `DELETE`) require `X-CSRF-Token` from `session.csrf_token`.
 - Missing/invalid CSRF token on cookie-session writes returns `403 FORBIDDEN`.
+- Sessions use sliding expiry. An authenticated request made after the
+  last-seen interval (`SESSION_LAST_SEEN_UPDATE_INTERVAL_SECONDS`) extends the
+  session to `SESSION_TTL_HOURS` from now, capped at `SESSION_MAX_AGE_DAYS`
+  after sign-in (default 90; `0` restores fixed expiry). Cookie sessions get the
+  `sid` cookie re-sent with the new `Max-Age` on that response.
 
 ## Invite acceptance UX requirement
 - Invite links must open an invite-acceptance experience, not a plain sign-in screen.

@@ -57,10 +57,12 @@ try {
     expectError(fn() => $service->create($auth, ['envelope' => $envelope, 'idempotency_key' => 'mut_' . str_repeat('f', 18)]), 409, 'ENCRYPTED_RECORD_TOMBSTONED');
     expectError(fn() => $service->delete($auth, $recordId, ['expected_revision' => 2, 'idempotency_key' => 'mut_' . str_repeat('g', 18)]), 409, 'ENCRYPTED_RECORD_TOMBSTONED');
     expectError(fn() => $service->sync($auth, '99', 10), 422, 'ENCRYPTED_SYNC_CURSOR_INVALID');
+    // Sync is compacted: a full sync omits the tombstoned record but still advances the cursor past it.
     $all = $service->sync($auth, '0', 2);
-    if (count($all['changes']) !== 2 || !$all['has_more'] || $all['next_cursor'] !== '2') throw new RuntimeException('sync pagination incorrect');
-    $rest = $service->sync($auth, $all['next_cursor'], 2);
-    if (count($rest['changes']) !== 1 || !$rest['changes'][0]['deleted'] || $rest['next_cursor'] !== '3') throw new RuntimeException('tombstone sync incorrect');
+    if ($all['changes'] !== [] || $all['has_more'] || $all['next_cursor'] !== '3') throw new RuntimeException('full sync of a tombstoned record incorrect');
+    // A client that saw revision 1 (cursor 1) receives only its tombstone, not the superseded revisions.
+    $rest = $service->sync($auth, '1', 2);
+    if (count($rest['changes']) !== 1 || !$rest['changes'][0]['deleted'] || $rest['changes'][0]['record_revision'] !== 3 || $rest['has_more'] || $rest['next_cursor'] !== '3') throw new RuntimeException('tombstone sync incorrect');
     $row = $pdo->prepare('SELECT vault_id, record_id, envelope_version, record_revision, iv, ciphertext, sync_sequence, is_deleted FROM encrypted_financial_records WHERE user_id = :user_id AND record_id = :record_id');
     $row->execute([':user_id' => $userId, ':record_id' => $recordId]); $stored = $row->fetch();
     if (!is_array($stored) || (int) $stored['is_deleted'] !== 1 || $stored['ciphertext'] !== null || str_contains(json_encode($stored), $canary)) throw new RuntimeException('stored tombstone or canary check failed');

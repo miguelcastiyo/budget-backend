@@ -12,6 +12,9 @@ use PDO;
 
 final class AuthService
 {
+    /** @var array{token:string,max_age:int}|null */
+    private ?array $cookieRenewal = null;
+
     public function __construct(
         private readonly PDO $pdo,
         private readonly Config $config
@@ -61,6 +64,7 @@ SELECT
   us.last_seen_at,
   us.last_authenticated_at AS session_last_authenticated_at,
   us.created_at AS session_created_at,
+  us.expires_at AS session_expires_at,
   u.id,
   u.email,
   u.display_name,
@@ -103,8 +107,17 @@ SQL;
         }
 
         if ($this->shouldTouchSession($row['last_seen_at'] ?? null)) {
-            $touch = $this->pdo->prepare('UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE session_id = :session_id');
-            $touch->execute([':session_id' => $sessionId]);
+            $renewedExpiry = $this->renewedExpiry($row['session_expires_at'] ?? null, $row['session_created_at'] ?? null);
+            if ($renewedExpiry === null) {
+                $touch = $this->pdo->prepare('UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE session_id = :session_id');
+                $touch->execute([':session_id' => $sessionId]);
+            } else {
+                $touch = $this->pdo->prepare('UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP, expires_at = :expires_at WHERE session_id = :session_id AND revoked_at IS NULL');
+                $touch->execute([':expires_at' => gmdate('Y-m-d H:i:s', $renewedExpiry), ':session_id' => $sessionId]);
+                if ($source === 'cookie' && $touch->rowCount() === 1) {
+                    $this->cookieRenewal = ['token' => $token, 'max_age' => max(0, $renewedExpiry - time())];
+                }
+            }
         }
 
         return new AuthContext(
@@ -114,6 +127,43 @@ SQL;
             $source,
             (string) ($row['device_id'] ?? '')
         );
+    }
+
+    /**
+     * The session cookie to re-send because this request extended a
+     * cookie-authenticated session, or null. Clears the pending renewal.
+     *
+     * @return array{token:string,max_age:int}|null
+     */
+    public function takeCookieRenewal(): ?array
+    {
+        $renewal = $this->cookieRenewal;
+        $this->cookieRenewal = null;
+        return $renewal;
+    }
+
+    /**
+     * Sliding expiry: an active session is extended to SESSION_TTL_HOURS from
+     * now, but never past SESSION_MAX_AGE_DAYS after it was created and never
+     * shortened. Returns the new expiry as a Unix timestamp, or null when the
+     * expiry does not change. SESSION_MAX_AGE_DAYS=0 disables extension.
+     */
+    private function renewedExpiry(mixed $expiresAt, mixed $createdAt): ?int
+    {
+        $maxAgeDays = $this->config->getInt('SESSION_MAX_AGE_DAYS', 90);
+        $ttlHours = $this->config->getInt('SESSION_TTL_HOURS', 168);
+        if ($maxAgeDays <= 0 || $ttlHours <= 0 || !is_string($expiresAt) || !is_string($createdAt)) {
+            return null;
+        }
+
+        $currentExpiry = strtotime($expiresAt . ' UTC');
+        $created = strtotime($createdAt . ' UTC');
+        if ($currentExpiry === false || $created === false) {
+            return null;
+        }
+
+        $candidate = min(time() + ($ttlHours * 3600), $created + ($maxAgeDays * 86400));
+        return $candidate > $currentExpiry ? $candidate : null;
     }
 
     private function isCsrfProtectedMethod(string $method): bool

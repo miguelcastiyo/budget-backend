@@ -43,8 +43,10 @@ php scripts/test_vault_foundations.php
 php scripts/test_vault_initialization_concurrency.php
 php scripts/test_encrypted_record_substrate.php
 php scripts/test_encrypted_record_batch.php
+php scripts/test_encrypted_record_sync_compaction.php
 php scripts/test_encrypted_by_default_lifecycle.php
 php scripts/test_session_reauthentication.php
+php scripts/test_session_sliding_expiry.php
 php scripts/check_privacy_parity_fixtures.php
 ```
 
@@ -52,7 +54,8 @@ php scripts/check_privacy_parity_fixtures.php
 
 `scripts/test_http_e2e.php` starts a real PHP server and exercises health
 probes, password sessions and CSRF, Vault setup, encrypted-record isolation,
-invitations, session maintenance, and password reset. CI and the deployment
+invitations, session maintenance (including sliding-expiry cookie renewal),
+and password reset. CI and the deployment
 checks run it against a disposable database. Locally, create an empty database
 named `budget_backend_e2e_test`, load `schema.sql`, and run:
 

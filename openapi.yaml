@@ -716,6 +716,13 @@ paths:
     get:
       tags: [EncryptedRecords]
       summary: Pull opaque encrypted-record changes after a cursor
+      description: >-
+        Compacted feed: each record whose latest mutation is after `after` is
+        returned once, at its latest revision, ordered by `sync_sequence`.
+        With `after=0` the first page is a snapshot of live records for a
+        client starting from empty state and omits tombstones; later pages
+        and incremental syncs include tombstones. On the final page
+        (`has_more: false`) `next_cursor` is the account's current sequence.
       security:
         - cookieAuth: []
         - sessionTokenAuth: []
