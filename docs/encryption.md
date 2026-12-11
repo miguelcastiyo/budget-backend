@@ -27,6 +27,11 @@ session-only and protected by recent authentication where required. The live
 account invalidates the old wrapper immediately, but historical snapshots may
 retain old wrapper material until the verified snapshot-retention boundary.
 
+Unlock grace (see [unlock-grace.md](unlock-grace.md)) wraps the Vault key with
+a short-lived server-issued AES-KW key for device-local storage. The server
+never receives that wrapped copy; it only decides, by session and time, whether
+to release the wrapping key again.
+
 ## Encrypted envelope
 
 An active encrypted record contains:

@@ -147,12 +147,36 @@ try {
     $isolated = request('GET', '/me/encrypted-records/' . $recordId, null, $other[2]);
     expectStatus($isolated, 404, 'cross-account record access');
     check(($isolated[1]['error']['code'] ?? '') === 'ENCRYPTED_RECORD_NOT_FOUND', 'unexpected isolation response');
+    // 3b. Vault unlock grace over HTTP: create, redeem, activity, lock; key-bearing responses are not cacheable.
+    expectStatus(request('POST', '/me/vault/unlock-grace', [], $cookie), 403, 'unlock grace without CSRF');
+    $grace = request('POST', '/me/vault/unlock-grace', [], $cookie, $csrf);
+    expectStatus($grace, 201, 'unlock grace create');
+    $graceId = $grace[1]['grace_id'] ?? '';
+    check(strlen((string) ($grace[1]['grace_key'] ?? '')) === 43 && ($grace[1]['idle_timeout_seconds'] ?? 0) === 600, 'unexpected unlock grace body');
+    check(preg_match('/^Cache-Control:\s*no-store/mi', $grace[3]) === 1, 'unlock grace create response is cacheable');
+    $redeemed = request('POST', '/me/vault/unlock-grace/' . $graceId . '/redeem', [], $cookie, $csrf);
+    expectStatus($redeemed, 200, 'unlock grace redeem');
+    check(($redeemed[1]['grace_key'] ?? '') === $grace[1]['grace_key'], 'redeem returned a different key');
+    check(preg_match('/^Cache-Control:\s*no-store/mi', $redeemed[3]) === 1, 'unlock grace redeem response is cacheable');
+    expectStatus(request('POST', '/me/vault/unlock-grace/' . $graceId . '/activity', [], $cookie, $csrf), 204, 'unlock grace activity');
+    $otherRedeem = request('POST', '/me/vault/unlock-grace/' . $graceId . '/redeem', [], $other[2], $other[1]['session']['csrf_token']);
+    expectStatus($otherRedeem, 404, 'unlock grace redeemed by another account');
+    check(($otherRedeem[1]['error']['code'] ?? '') === 'UNLOCK_GRACE_UNAVAILABLE', 'unexpected cross-account unlock grace error');
+    expectStatus(request('DELETE', '/me/vault/unlock-grace', null, $cookie, $csrf), 204, 'unlock grace lock now');
+    expectStatus(request('POST', '/me/vault/unlock-grace/' . $graceId . '/redeem', [], $cookie, $csrf), 404, 'unlock grace after lock now');
+    $graceBeforeLogout = request('POST', '/me/vault/unlock-grace', [], $cookie, $csrf);
+    expectStatus($graceBeforeLogout, 201, 'unlock grace before sign-out');
+    echo "HTTP vault unlock grace passed\n";
+
     // Age the session so sign-out also triggers sliding renewal: the clearing cookie must still win.
     $pdo->prepare('UPDATE user_sessions SET last_seen_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 HOUR) WHERE session_id = ?')->execute([explode('.', substr($cookie, strlen('sid=')), 2)[0]]);
     $logout = request('DELETE', '/auth/sessions/current', null, $cookie, $csrf);
     expectStatus($logout, 204, 'logout');
     check(preg_match('/^Set-Cookie:\s*sid=;[^\r\n]*Max-Age=0/mi', $logout[3]) === 1, 'logout did not clear the session cookie');
     expectStatus(request('GET', '/me/vault', null, $cookie), 401, 'revoked session');
+    $orphaned = $pdo->prepare('SELECT COUNT(*) FROM vault_unlock_grace_keys g JOIN user_sessions s ON s.session_id = g.session_id WHERE g.grace_id = ? AND s.revoked_at IS NULL');
+    $orphaned->execute([$graceBeforeLogout[1]['grace_id']]);
+    check((int) $orphaned->fetchColumn() === 0, 'unlock grace is still redeemable after sign-out');
     echo "HTTP encrypted records and account isolation passed\n";
 
     // 4. Invitation lifecycle: create, preview, accept with password, list, revoke.

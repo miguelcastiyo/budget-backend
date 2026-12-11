@@ -77,3 +77,22 @@ deployment could capture secrets or plaintext while the application is
 unlocked. This design protects stored backend/database/backup data from
 ordinary operator access; it is not an independently distributed-client trust
 model.
+
+## Unlock grace
+
+To survive page reloads (iOS discards backgrounded web apps), a client may keep
+its Vault key wrapped with a server-issued `grace_key` in device storage. This
+is a split key: the database stores only `grace_key`, never the wrapped Vault
+key, and the device stores only the wrapped copy. A database or backup copy
+alone, or the device storage alone, cannot recover the Vault key. The server
+releases `grace_key` only to the issuing session while it is live, within the
+idle timeout (default 10 minutes since the client was last active) and maximum
+age (default 12 hours). Rows are deleted on Lock, expiry, and Vault credential
+changes, and become unusable when the session ends.
+
+The accepted trade-off: during the grace window, someone holding the unlocked,
+signed-in device can reopen the Vault without Quick Unlock or the passphrase,
+the same exposure as an application that is still open in memory. Operators
+with live database access and the device's storage together could recover the
+Vault key while a grace is valid. Setting `VAULT_UNLOCK_GRACE_IDLE_SECONDS=0`
+disables the feature.

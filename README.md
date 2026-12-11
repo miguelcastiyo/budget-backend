@@ -6,6 +6,7 @@
 - [Privacy model](docs/privacy.md)
 - [Encryption architecture](docs/encryption.md)
 - [Privacy migration](docs/migration.md)
+- [Vault unlock grace](docs/unlock-grace.md)
 - [Backend testing](docs/testing.md)
 - [Backend operations](docs/operations.md)
 - [API contract](openapi.yaml) (source of truth)
@@ -28,7 +29,8 @@ encrypted-record concerns:
 - Invite-only authentication, sessions, password reset, and account deletion.
 - Profile, preferences, onboarding status, email changes, and Google conversion.
 - Vault setup, passphrase and recovery metadata, migration status, Quick Unlock,
-  device lifecycle, and privacy-safe operational status.
+  unlock grace ([docs/unlock-grace.md](docs/unlock-grace.md)), device
+  lifecycle, and privacy-safe operational status.
 - Session-authenticated audit-log access.
 - Encrypted financial record create, update, delete, batch, sync, revision, and
   conflict handling.
@@ -133,6 +135,15 @@ Production requires a non-wildcard HTTPS origin whose host is the RP ID or a
 subdomain of it. The backend fails closed when these values are missing or
 invalid; it never derives trust from request headers. Local development may
 use the localhost values in `.env.example`.
+
+Vault unlock grace (reopen the Vault after a reload without Quick Unlock):
+```bash
+VAULT_UNLOCK_GRACE_IDLE_SECONDS=600   # 0 disables the feature
+VAULT_UNLOCK_GRACE_MAX_HOURS=12
+RATE_LIMIT_UNLOCK_GRACE_MAX=30
+RATE_LIMIT_UNLOCK_GRACE_WINDOW_SECONDS=600
+```
+
 Configure backend error reporting:
 ```bash
 ERROR_ALERT_WEBHOOK_URL= # optional Slack, Discord, or generic webhook URL for 5xx exceptions

@@ -41,6 +41,9 @@ use App\Privacy\QuickUnlockService;
 use App\Devices\DeviceLifecycleService;
 use App\Privacy\EncryptedRecordRepository;
 use App\Privacy\EncryptedRecordService;
+use App\Privacy\UnlockGraceRepository;
+use App\Privacy\UnlockGraceService;
+use App\Controllers\UnlockGraceController;
 use Throwable;
 
 final class App
@@ -141,9 +144,11 @@ final class App
         $financialStates = new FinancialPrivacyStateService($pdo);
         $vaultRepository = new VaultRepository($pdo);
         $privacyStatusController = new PrivacyStatusController($auth, $financialStates);
-        $vaultController = new VaultController($auth, new VaultService($pdo, $vaultRepository, $financialStates, $recentAuth, $auditLogger));
+        $unlockGraceRepository = new UnlockGraceRepository($pdo);
+        $vaultController = new VaultController($auth, new VaultService($pdo, $vaultRepository, $financialStates, $recentAuth, $auditLogger, $unlockGraceRepository));
+        $unlockGraceController = new UnlockGraceController($auth, new UnlockGraceService($config, $financialStates, $vaultRepository, $unlockGraceRepository, $auditLogger));
         $quickUnlockController = new QuickUnlockController($auth, new QuickUnlockService($pdo, $config, $financialStates, $vaultRepository, $recentAuth, new QuickUnlockRepository($pdo), $auditLogger));
-        $deviceLifecycle = new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), $auditLogger);
+        $deviceLifecycle = new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), $auditLogger, $unlockGraceRepository);
         $deviceController = new \App\Controllers\DeviceController($pdo, $auth, $recentAuth, $deviceLifecycle);
         $encryptedRecordController = new EncryptedRecordController($auth, new EncryptedRecordService($pdo, new EncryptedRecordRepository($pdo), new VaultRepository($pdo), $financialStates, $auditLogger));
 
@@ -187,6 +192,10 @@ final class App
         $add('GET', '/me/vault/quick-unlock', fn(Request $request) => $quickUnlockController->status($request));
         $add('POST', '/me/vault/quick-unlock/assertion/complete', fn(Request $request) => $quickUnlockController->assertionComplete($request));
         $add('DELETE', '/me/vault/quick-unlock/{quick_unlock_id}', fn(Request $request, array $params) => $quickUnlockController->revoke($request, $params));
+        $add('POST', '/me/vault/unlock-grace', fn(Request $request) => $unlockGraceController->create($request));
+        $add('DELETE', '/me/vault/unlock-grace', fn(Request $request) => $unlockGraceController->revoke($request));
+        $add('POST', '/me/vault/unlock-grace/{grace_id}/redeem', fn(Request $request, array $params) => $unlockGraceController->redeem($request, $params));
+        $add('POST', '/me/vault/unlock-grace/{grace_id}/activity', fn(Request $request, array $params) => $unlockGraceController->activity($request, $params));
         $add('GET', '/me/devices', fn(Request $request) => $deviceController->list($request));
         $add('DELETE', '/me/devices/{device_id}', fn(Request $request, array $params) => $deviceController->revoke($request, $params));
         $add('POST', '/me/encrypted-records', fn(Request $request) => $encryptedRecordController->create($request));
@@ -323,6 +332,16 @@ final class App
             $max = $this->config->getInt('RATE_LIMIT_EMAIL_CHANGE_VERIFY_MAX', 10);
             $window = $this->config->getInt('RATE_LIMIT_EMAIL_CHANGE_VERIFY_WINDOW_SECONDS', 600);
             $this->hitAuthenticatedRateLimit($request, 'email-change-verify', $max, $window);
+            return;
+        }
+
+        if ($method === 'POST' && ($path === '/me/vault/unlock-grace' || preg_match('#^/me/vault/unlock-grace/[^/]+/redeem$#', $path) === 1)) {
+            $this->hitAuthenticatedRateLimit(
+                $request,
+                'unlock-grace',
+                $this->config->getInt('RATE_LIMIT_UNLOCK_GRACE_MAX', 30),
+                $this->config->getInt('RATE_LIMIT_UNLOCK_GRACE_WINDOW_SECONDS', 600)
+            );
             return;
         }
 

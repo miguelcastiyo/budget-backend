@@ -129,6 +129,65 @@ paths:
       responses:
         '200': {description: Credential revoked}
         '403': {description: Recent authentication required}
+  /me/vault/unlock-grace:
+    post:
+      tags: [Vault]
+      summary: Start an unlock grace for the current session
+      description: >-
+        Issues the server half of a split key (see docs/unlock-grace.md). The
+        client wraps its Vault key with `grace_key`, keeps only the wrapped copy
+        on the device, and discards `grace_key`. Replaces any earlier grace for
+        this session. Interactive sessions on encrypted accounts only.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      responses:
+        '201':
+          description: 'Grace issued (response is `Cache-Control: no-store`)'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UnlockGraceResponse'}
+        '403': {description: Interactive session required}
+        '404': {description: 'UNLOCK_GRACE_UNAVAILABLE (feature disabled) or VAULT_NOT_INITIALIZED'}
+        '409': {description: Encrypted financial authority is not enabled}
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+    delete:
+      tags: [Vault]
+      summary: End this session's unlock grace ("Lock now"); idempotent
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      responses:
+        '204': {description: No grace remains for this session}
+  /me/vault/unlock-grace/{grace_id}/redeem:
+    post:
+      tags: [Vault]
+      summary: Return the grace key while the grace is still valid
+      description: >-
+        Valid only for the session that created it, while that session is live,
+        within `idle_timeout_seconds` of the last create/redeem/activity call,
+        and within the maximum age (12 hours by default). Restarts the idle
+        timeout. Any failure returns 404 UNLOCK_GRACE_UNAVAILABLE and forgets
+        the grace; the client then falls back to normal unlock.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      parameters:
+        - {in: path, name: grace_id, required: true, schema: {type: string, pattern: '^grace_[a-f0-9]{20}$'}}
+      responses:
+        '200':
+          description: 'Grace key (response is `Cache-Control: no-store`)'
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/UnlockGraceResponse'}
+        '404': {description: UNLOCK_GRACE_UNAVAILABLE}
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
+  /me/vault/unlock-grace/{grace_id}/activity:
+    post:
+      tags: [Vault]
+      summary: Record that the client is in use, restarting the idle timeout
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      parameters:
+        - {in: path, name: grace_id, required: true, schema: {type: string, pattern: '^grace_[a-f0-9]{20}$'}}
+      responses:
+        '204': {description: Idle timeout restarted}
+        '404': {description: UNLOCK_GRACE_UNAVAILABLE; the client should delete its wrapped copy}
   /me/devices:
     get:
       tags: [Profile]
@@ -1654,6 +1713,24 @@ components:
           maxLength: 128
           pattern: '^[A-Za-z0-9_-]+$'
       required: [expected_revision, idempotency_key]
+
+    UnlockGraceResponse:
+      type: object
+      properties:
+        grace_id:
+          type: string
+          pattern: '^grace_[a-f0-9]{20}$'
+        grace_key:
+          type: string
+          description: 32 random bytes, Base64URL without padding. Use as an AES-KW key; never persist it.
+        idle_timeout_seconds:
+          type: integer
+          description: The grace ends this many seconds after the last create, redeem, or activity call.
+        expires_at:
+          type: string
+          format: date-time
+          description: When the grace ends if there is no further activity (UTC).
+      required: [grace_id, grace_key, idle_timeout_seconds, expires_at]
 
     EncryptedRecordSyncResponse:
       type: object

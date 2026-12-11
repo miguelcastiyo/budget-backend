@@ -7,13 +7,14 @@ namespace App\Devices;
 use App\Auth\AuthContext;
 use App\Http\HttpException;
 use App\Privacy\QuickUnlockRepository;
+use App\Privacy\UnlockGraceRepository;
 use App\Security\AuditLogger;
 use App\Http\Request;
 use PDO;
 
 final class DeviceLifecycleService
 {
-    public function __construct(private readonly PDO $pdo, private readonly QuickUnlockRepository $quickUnlock, private readonly AuditLogger $audit) {}
+    public function __construct(private readonly PDO $pdo, private readonly QuickUnlockRepository $quickUnlock, private readonly AuditLogger $audit, private readonly ?UnlockGraceRepository $unlockGrace = null) {}
 
     public function remove(AuthContext $auth, Request $httpRequest, string $deviceId): array
     {
@@ -24,6 +25,7 @@ final class DeviceLifecycleService
             $select->execute([':u'=>$auth->userId(), ':d'=>$deviceId]); $row=$select->fetch();
             if (!is_array($row)) { $this->pdo->rollBack(); throw new HttpException(404,'DEVICE_NOT_FOUND','Device was not found'); }
             $this->quickUnlock->revokeByDevice($auth->userId(),$deviceId);
+            $this->unlockGrace?->deleteForDevice($auth->userId(),$deviceId);
             $sessions=$this->pdo->prepare('UPDATE user_sessions SET revoked_at=COALESCE(revoked_at,UTC_TIMESTAMP()) WHERE user_id=:u AND device_id=:d AND revoked_at IS NULL');$sessions->execute([':u'=>$auth->userId(),':d'=>$deviceId]);
             $this->pdo->commit();
             $current=$auth->deviceId!==null && hash_equals((string)$auth->deviceId,$deviceId);

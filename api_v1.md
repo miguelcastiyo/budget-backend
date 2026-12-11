@@ -2265,6 +2265,25 @@ material, non-secret PRF input, device association, counters, and an opaque
 wrapped Vault key. PRF output, the derived Quick Unlock key, Vault key,
 passphrase, Recovery Code, and financial plaintext never cross the API.
 
+Vault unlock grace lets a client reopen its Vault after a page reload (iOS
+discards backgrounded web apps) without repeating Quick Unlock, for a short
+server-enforced window. It is a split key; see
+[docs/unlock-grace.md](docs/unlock-grace.md) for the client protocol.
+
+- `POST /api/v1/me/vault/unlock-grace` → `201 {grace_id, grace_key, idle_timeout_seconds, expires_at}`
+- `POST /api/v1/me/vault/unlock-grace/{grace_id}/redeem` → `200`, same body
+- `POST /api/v1/me/vault/unlock-grace/{grace_id}/activity` → `204`
+- `DELETE /api/v1/me/vault/unlock-grace` → `204` (idempotent "Lock now")
+
+A grace is valid only for the session that created it while that session is
+live, within `VAULT_UNLOCK_GRACE_IDLE_SECONDS` (default 600) of the last
+create/redeem/activity call, and within `VAULT_UNLOCK_GRACE_MAX_HOURS`
+(default 12) of creation. Every failure is `404 UNLOCK_GRACE_UNAVAILABLE`.
+Sign-out, device removal, password reset, account deletion, session expiry,
+and Vault passphrase or recovery replacement end it. Responses carrying
+`grace_key` are `Cache-Control: no-store`. The server never receives the
+wrapped Vault key.
+
 `GET /api/v1/me/devices` lists coarse device metadata grouped by the opaque
 client-generated `device_id`. `DELETE /api/v1/me/devices/{device_id}` is
 session-only and recent-auth-protected and transactionally revokes every

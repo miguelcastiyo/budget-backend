@@ -18,7 +18,8 @@ final class VaultService
         private readonly VaultRepository $vaults,
         private readonly FinancialPrivacyStateService $states,
         private readonly RecentAuthGuard $recentAuth,
-        private readonly AuditLogger $audit
+        private readonly AuditLogger $audit,
+        private readonly ?UnlockGraceRepository $unlockGrace = null
     ) {
     }
 
@@ -101,6 +102,8 @@ final class VaultService
         $wrapper = is_array($payload['passphrase_wrap'] ?? null) ? $payload['passphrase_wrap'] : [];
         $data = $this->validatePassphraseWrapper($wrapper);
         $vault = $this->vaults->replacePassphraseWrapper($auth->userId(), $data);
+        // A Vault credential change ends every unlock grace, on every device.
+        $this->unlockGrace?->deleteForUser($auth->userId());
         if ($request !== null) {
             $this->audit->record(
                 $request,
@@ -124,6 +127,7 @@ final class VaultService
         $wrapped = $this->decodeBinary($recovery['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
         if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
         $vault = $this->vaults->replaceRecoveryWrapper($auth->userId(), $wrapped);
+        $this->unlockGrace?->deleteForUser($auth->userId());
         if ($request !== null) {
             $this->audit->record(
                 $request,
