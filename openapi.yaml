@@ -957,6 +957,77 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
 
+  /me/encrypted-records/batch:
+    post:
+      tags: [EncryptedRecords]
+      summary: Apply encrypted record mutations atomically
+      description: >-
+        A matching retry returns the stored result. Reusing a retained key for
+        a different request, or for a request whose original payload cannot
+        be verified, returns ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT.
+      security:
+        - cookieAuth: []
+        - sessionTokenAuth: []
+      parameters:
+        - $ref: '#/components/parameters/XCsrfToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotency_key, creates, updates, tombstones]
+              properties:
+                idempotency_key:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+                  pattern: '^[A-Za-z0-9_-]+$'
+                creates:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/EncryptedRecordMutationRequest'
+                updates:
+                  type: array
+                  items:
+                    $ref: '#/components/schemas/EncryptedRecordUpdateRequest'
+                tombstones:
+                  type: array
+                  items:
+                    allOf:
+                      - $ref: '#/components/schemas/EncryptedRecordDeleteRequest'
+                      - type: object
+                        required: [record_id]
+                        properties:
+                          record_id:
+                            type: string
+                            pattern: '^(?:rec_[A-Za-z0-9_-]{8,90}|mig:[A-Za-z0-9_:-]{1,90})$'
+      responses:
+        '200':
+          description: Committed batch or matching replay
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [records, idempotent]
+                properties:
+                  records:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/EncryptedRecordEnvelope'
+                  idempotent:
+                    type: boolean
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
   /me/encrypted-records/sync:
     get:
       tags: [EncryptedRecords]

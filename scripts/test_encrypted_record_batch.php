@@ -22,7 +22,7 @@ $userId = (int) $pdo->lastInsertId();
 $pdo->prepare('INSERT INTO password_credentials (user_id, password_hash) VALUES (:user_id, :password_hash)')->execute([':user_id'=>$userId, ':password_hash'=>password_hash('phase6b-test', PASSWORD_DEFAULT)]);
 function batchB64(string $bytes): string { return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '='); }
 function batchEnvelope(string $vault, string $id, int $revision, ?string $ciphertext = null): array { return ['vault_id'=>$vault,'record_id'=>$id,'envelope_version'=>1,'record_revision'=>$revision,'iv'=>batchB64(str_repeat('i',12)),'ciphertext'=>batchB64($ciphertext ?? random_bytes(40)),'sync_sequence'=>'0','deleted'=>false]; }
-function batchError(callable $fn, string $code): void { try { $fn(); } catch (HttpException $e) { if ($e->errorCode !== $code) throw new RuntimeException("expected {$code}, got {$e->errorCode}"); return; } throw new RuntimeException("expected {$code}"); }
+function batchError(callable $fn, string $code, int $status): void { try { $fn(); } catch (HttpException $e) { if ($e->errorCode !== $code || $e->status !== $status) throw new RuntimeException("expected {$status} {$code}, got {$e->status} {$e->errorCode}"); return; } throw new RuntimeException("expected {$status} {$code}"); }
 try {
     $vaultId = "vault_batch_{$suffix}"; $vaults = new VaultRepository($pdo);
     $vaults->create($userId, $vaultId, ['crypto_profile_version'=>1,'passphrase_kdf'=>'PBKDF2','passphrase_kdf_hash'=>'SHA-256','passphrase_kdf_iterations'=>VaultCryptoProfile::KDF_ITERATIONS,'passphrase_wrap_algorithm'=>'AES-KW','passphrase_kdf_salt'=>str_repeat('s',32),'passphrase_wrapped_vault_key'=>str_repeat('p',40),'recovery_wrap_algorithm'=>'AES-KW','recovery_wrapped_vault_key'=>str_repeat('r',40)]);
@@ -30,15 +30,57 @@ try {
     $service = new EncryptedRecordService($pdo, new EncryptedRecordRepository($pdo), $vaults, new FinancialPrivacyStateService($pdo), new AuditLogger($pdo));
     $auth = new AuthContext(['id'=>$userId,'role'=>'member'], 'session', "batch-session-{$suffix}");
     $a = 'rec_' . str_repeat('a', 18); $b = 'rec_' . str_repeat('b', 18); $batchKey = 'mut_' . str_repeat('k', 18);
-    $created = $service->batch($auth, ['idempotency_key'=>$batchKey,'creates'=>[['envelope'=>batchEnvelope($vaultId,$a,1),'idempotency_key'=>'mut_'.str_repeat('1',18)],['envelope'=>batchEnvelope($vaultId,$b,1),'idempotency_key'=>'mut_'.str_repeat('2',18)]],'updates'=>[],'tombstones'=>[]]);
+    $payload = [
+        'idempotency_key' => $batchKey,
+        'creates' => [
+            ['envelope' => batchEnvelope($vaultId, $a, 1), 'idempotency_key' => 'mut_' . str_repeat('1', 18)],
+            ['envelope' => batchEnvelope($vaultId, $b, 1), 'idempotency_key' => 'mut_' . str_repeat('2', 18)],
+        ],
+        'updates' => [],
+        'tombstones' => [],
+    ];
+    $created = $service->batch($auth, $payload);
     if (count($created['records']) !== 2 || $created['records'][0]['sync_sequence'] !== '1' || $created['records'][1]['sync_sequence'] !== '2') throw new RuntimeException('batch create sequence failed');
-    $retry = $service->batch($auth, ['idempotency_key'=>$batchKey,'creates'=>[],'updates'=>[],'tombstones'=>[]]);
-    if (($retry['idempotent'] ?? false) !== true || count($retry['records']) !== 2) throw new RuntimeException('batch retry failed');
+    $reordered = array_reverse($payload, true);
+    $reordered['creates'][0]['envelope'] = array_reverse($payload['creates'][0]['envelope'], true);
+    foreach ([$payload, $reordered] as $retryPayload) {
+        $retry = $service->batch($auth, $retryPayload);
+        if ($retry['idempotent'] !== true || $retry['records'] !== $created['records']) {
+            throw new RuntimeException('A matching batch retry must return the original records');
+        }
+    }
+
+    $reorderedList = array_replace($payload, ['creates' => array_reverse($payload['creates'])]);
+    $changedCiphertext = $payload;
+    $changedCiphertext['creates'][0]['envelope']['ciphertext'] = batchB64(random_bytes(40));
+    foreach ([$reorderedList, $changedCiphertext, array_replace($payload, ['creates' => []])] as $conflict) {
+        batchError(fn() => $service->batch($auth, $conflict), 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 409);
+    }
+
+    $legacyKey = 'mut_' . str_repeat('l', 18);
+    $legacy = $pdo->prepare('INSERT INTO encrypted_record_batches (user_id, idempotency_key, result_json) VALUES (:user_id, :key, :result)');
+    $legacy->execute([':user_id' => $userId, ':key' => $legacyKey, ':result' => json_encode($created, JSON_THROW_ON_ERROR)]);
+    batchError(fn() => $service->batch($auth, array_replace($payload, ['idempotency_key' => $legacyKey])), 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 409);
+
     $valid = batchEnvelope($vaultId,$a,2); $stale = batchEnvelope($vaultId,$b,2);
-    batchError(fn() => $service->batch($auth, ['idempotency_key'=>'mut_'.str_repeat('c',18),'creates'=>[],'updates'=>[['envelope'=>$valid,'expected_revision'=>1,'idempotency_key'=>'mut_'.str_repeat('3',18)],['envelope'=>$stale,'expected_revision'=>0,'idempotency_key'=>'mut_'.str_repeat('4',18)]],'tombstones'=>[]]), 'ENCRYPTED_RECORD_PAYLOAD_INVALID');
+    $invalid = [
+        'idempotency_key' => 'mut_' . str_repeat('c', 18),
+        'creates' => [],
+        'updates' => [
+            ['envelope' => $valid, 'expected_revision' => 1, 'idempotency_key' => 'mut_' . str_repeat('3', 18)],
+            ['envelope' => $stale, 'expected_revision' => 0, 'idempotency_key' => 'mut_' . str_repeat('4', 18)],
+        ],
+        'tombstones' => [],
+    ];
+    batchError(fn() => $service->batch($auth, $invalid), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
     $rows = $pdo->prepare('SELECT record_id,record_revision,sync_sequence FROM encrypted_financial_records WHERE user_id=:user_id ORDER BY record_id'); $rows->execute([':user_id'=>$userId]);
     foreach ($rows->fetchAll() as $row) if ((int)$row['record_revision'] !== 1 || (int)$row['sync_sequence'] > 2) throw new RuntimeException('failed batch partially persisted');
     $all = $service->sync($auth, '0', 10); if (count($all['changes']) !== 2 || $all['next_cursor'] !== '2') throw new RuntimeException('batch sync sequence integrity failed');
+    $invalid['updates'][1]['expected_revision'] = 1;
+    $corrected = $service->batch($auth, $invalid);
+    if ($corrected['idempotent'] !== false || array_column($corrected['records'], 'sync_sequence') !== ['3', '4']) {
+        throw new RuntimeException('A failed batch held its key or consumed a sync sequence');
+    }
     echo "Encrypted record batch tests passed\n";
 } finally {
     $pdo->prepare('DELETE FROM encrypted_record_batches WHERE user_id=:id')->execute([':id'=>$userId]);

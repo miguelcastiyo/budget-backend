@@ -68,22 +68,23 @@ the opaque bytes; it does not decrypt or independently verify the AAD.
 ## Revisions, sync, and batches
 
 Single-record creates, updates, and deletes use optimistic expected revisions.
-Every accepted mutation receives the next per-user sync sequence and appends
-an immutable change-log row. Deletes retain identity and revision as
-tombstones, but remove ciphertext.
+Every accepted mutation receives the next per-user sync sequence. Deletes
+retain identity and revision as tombstones and clear the current ciphertext.
 
 Sync is compacted. `GET /me/encrypted-records/sync` reads the current record
-rows, not the change log, so each record changed after the cursor appears once
-at its latest revision; superseded revisions are never replayed. A sync from
+rows, so each record changed after the cursor appears once at its latest
+revision. A sync from
 cursor `0` is a full snapshot for a client holding no records and omits
 tombstones from that first page. Later pages and incremental syncs include
 tombstones. On the final page `next_cursor` advances to the account's current
 sequence. A record that changes while a client pages through the feed moves to
-a higher sequence and is delivered again. The change log remains the
-append-only history of every mutation.
+a higher sequence and is delivered again.
 
 The batch endpoint accepts creates, updates, and tombstones under one
-idempotency key. It locks affected records, assigns sequences, writes the
-current row and change log atomically, and stores the result. A retry returns
-the stored result without allocating another revision or sequence. Any member
-validation or conflict rolls back the complete batch.
+idempotency key. It stores a request fingerprint and a replay result in the
+same transaction as the affected records. A retry of the original payload
+returns the stored result without allocating another revision or sequence.
+JSON object property order can change. Mutation list order and encrypted
+envelopes must match. A different payload or a retained result without a
+fingerprint returns `409 ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT`. Any member
+validation failure or conflict rolls back the complete batch.

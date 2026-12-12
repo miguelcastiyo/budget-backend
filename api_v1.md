@@ -98,6 +98,8 @@ The visible envelope metadata is limited to the opaque `vault_id` and `record_id
 
 Updates require `expected_revision` and an envelope revision exactly one higher. Stale writes return `ENCRYPTED_RECORD_REVISION_CONFLICT`; exact mutation retries are idempotent. Deletes create retained sync-visible tombstones, and record IDs are never reusable. Sync uses `after` plus bounded cursor pagination and is compacted: each record changed after the cursor is returned once at its latest revision. Omitted/zero `after` returns a snapshot of live records for a client starting from empty state (tombstones omitted from that first page); clients must replace, not merge, local state when syncing from `0`. On the final page `next_cursor` advances to the account's current sequence.
 
+Retry a batch with the same `idempotency_key` and the original payload, including the original encrypted envelopes, per-record mutation keys, and mutation order. While the replay row is retained, a matching retry returns its stored records with `idempotent: true`. A different payload for the same key returns HTTP 409 with `ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT`. Stored results from before request fingerprinting return the same conflict because the original request cannot be verified. After either conflict, sync to check the current state before submitting a new batch.
+
 ### Goals
 - Invite-only access, no public sign-up.
 - Support Google and email/password.

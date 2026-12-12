@@ -171,14 +171,50 @@ final class EncryptedRecordService
     {
         $userId = $this->guard($auth);
         $batchKey = $this->mutationId($payload['idempotency_key'] ?? null);
-        foreach (['creates', 'updates', 'tombstones'] as $key) if (!is_array($payload[$key] ?? null)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
+        foreach (['creates', 'updates', 'tombstones'] as $key) {
+            if (!is_array($payload[$key] ?? null)) {
+                throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
+            }
+            $payload[$key] = array_values($payload[$key]);
+        }
+        try {
+            $requestDigest = hash('sha256', json_encode($this->orderBatchObjectKeys($payload), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+        } catch (\JsonException) {
+            throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
+        }
+
         $this->pdo->beginTransaction();
         try {
+            // Claim the key before locking records. The placeholder and final result commit together.
+            $claim = $this->pdo->prepare(
+                "INSERT INTO encrypted_record_batches (user_id, idempotency_key, request_digest, result_json)
+                 VALUES (:user_id, :key, :request_digest, 'null')
+                 ON DUPLICATE KEY UPDATE id = id"
+            );
+            $claim->execute([':user_id' => $userId, ':key' => $batchKey, ':request_digest' => $requestDigest]);
+            $marker = $this->pdo->prepare(
+                'SELECT id, request_digest, result_json FROM encrypted_record_batches
+                 WHERE user_id = :user_id AND idempotency_key = :key FOR UPDATE'
+            );
+            $marker->execute([':user_id' => $userId, ':key' => $batchKey]);
+            $batch = $marker->fetch();
+            if ($batch === false) {
+                throw new \RuntimeException('Encrypted batch reservation is missing');
+            }
+            if ($batch['request_digest'] === null) {
+                throw new HttpException(409, 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 'The original encrypted batch request cannot be verified');
+            }
+            if (!hash_equals((string) $batch['request_digest'], $requestDigest)) {
+                throw new HttpException(409, 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 'Batch idempotency key was already used with a different request');
+            }
+            if ($batch['result_json'] !== 'null') {
+                $result = json_decode((string) $batch['result_json'], true, 512, JSON_THROW_ON_ERROR);
+                $result['idempotent'] = true;
+                $this->pdo->commit();
+                return $result;
+            }
+
             $this->records->ensureSyncState($userId);
-            $marker = $this->pdo->prepare('SELECT result_json FROM encrypted_record_batches WHERE user_id=:user_id AND idempotency_key=:key FOR UPDATE');
-            $marker->execute([':user_id'=>$userId, ':key'=>$batchKey]);
-            $existingBatch = $marker->fetchColumn();
-            if ($existingBatch !== false) { $this->pdo->commit(); return array_merge(json_decode((string)$existingBatch, true, 512, JSON_THROW_ON_ERROR), ['idempotent'=>true]); }
             $results = [];
             foreach ($payload['creates'] as $item) {
                 if (!is_array($item)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
@@ -200,8 +236,26 @@ final class EncryptedRecordService
                 if (!is_array($item)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid'); $recordId=(string)($item['record_id']??''); $this->validateRecordId($recordId); $expected=$this->expectedRevision($item['expected_revision']??null); $mutationId=$this->mutationId($item['idempotency_key']??null); $digest=hash('sha256',$recordId.'|'.$expected.'|'.$mutationId); $row=$this->records->findForUpdate($userId,$recordId);
                 if ($row===null) throw new HttpException(404,'ENCRYPTED_RECORD_NOT_FOUND','Encrypted record not found'); if ($this->sameMutation($row,$mutationId,$digest)) { $results[]=$this->output($row); continue; } if ((int)$row['is_deleted']===1 || (int)$row['record_revision']!==$expected) throw new HttpException(409,'ENCRYPTED_RECORD_REVISION_CONFLICT','Encrypted record revision conflict'); $data=['vault_id'=>(string)$row['vault_id'],'record_id'=>$recordId,'envelope_version'=>(int)$row['envelope_version'],'record_revision'=>$expected+1,'sync_sequence'=>$this->records->nextSyncSequence($userId),'mutation_id'=>$mutationId,'digest'=>$digest,'is_deleted'=>1,'iv'=>null,'ciphertext'=>null]; $this->records->tombstone($userId,$recordId,$data); $results[]=$this->output($this->records->findForUpdate($userId,$recordId)??$data);
             }
-            $result=['records'=>$results,'idempotent'=>false]; $insert=$this->pdo->prepare('INSERT INTO encrypted_record_batches (user_id,idempotency_key,result_json) VALUES (:user_id,:key,:result)'); $insert->execute([':user_id'=>$userId,':key'=>$batchKey,':result'=>json_encode($result,JSON_THROW_ON_ERROR)]); $this->pdo->commit(); return $result;
+            $result = ['records' => $results, 'idempotent' => false];
+            $save = $this->pdo->prepare('UPDATE encrypted_record_batches SET result_json = :result WHERE id = :id');
+            $save->execute([':id' => $batch['id'], ':result' => json_encode($result, JSON_THROW_ON_ERROR)]);
+            $this->pdo->commit();
+            return $result;
         } catch (\Throwable $e) { if ($this->pdo->inTransaction()) $this->pdo->rollBack(); throw $e; }
+    }
+
+    /** Object key order is immaterial. Mutation lists retain their original order. */
+    private function orderBatchObjectKeys(array $value): array
+    {
+        if (!array_is_list($value)) {
+            ksort($value, SORT_STRING);
+        }
+        foreach ($value as $key => $member) {
+            if (is_array($member)) {
+                $value[$key] = $this->orderBatchObjectKeys($member);
+            }
+        }
+        return $value;
     }
 
     private function guard(AuthContext $auth): int

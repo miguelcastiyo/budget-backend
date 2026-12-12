@@ -186,6 +186,23 @@ try {
     $record = request('GET', '/me/encrypted-records/' . $recordId, null, $cookie);
     expectStatus($record, 200, 'record retrieval');
     check(($record[1]['ciphertext'] ?? '') === $ciphertext, 'ciphertext did not round trip');
+
+    $batchEnvelope = array_replace($envelope, ['record_id' => 'rec_' . bin2hex(random_bytes(12))]);
+    $batch = [
+        'idempotency_key' => 'batch_' . bin2hex(random_bytes(12)),
+        'creates' => [['envelope' => $batchEnvelope, 'idempotency_key' => 'mut_' . bin2hex(random_bytes(12))]],
+        'updates' => [],
+        'tombstones' => [],
+    ];
+    $batchCreated = request('POST', '/me/encrypted-records/batch', $batch, $cookie, $csrf);
+    expectStatus($batchCreated, 200, 'batch creation');
+    $batchReplay = request('POST', '/me/encrypted-records/batch', $batch, $cookie, $csrf);
+    expectStatus($batchReplay, 200, 'batch replay');
+    check($batchReplay[1] === array_replace($batchCreated[1], ['idempotent' => true]), 'batch replay did not return the original result');
+    $batchConflict = request('POST', '/me/encrypted-records/batch', array_replace($batch, ['creates' => []]), $cookie, $csrf);
+    expectStatus($batchConflict, 409, 'batch key reused with a different payload');
+    check(($batchConflict[1]['error']['code'] ?? '') === 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 'unexpected batch key conflict code');
+
     $other = request('POST', '/auth/sessions/password', ['email' => $users[1][1], 'password' => $password]);
     expectStatus($other, 200, 'second user login');
     $otherVault = request('POST', '/me/vault', $vaultPayload, $other[2], $other[1]['session']['csrf_token']);
