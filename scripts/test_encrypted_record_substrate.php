@@ -38,7 +38,8 @@ try {
     $service = new EncryptedRecordService($pdo, new EncryptedRecordRepository($pdo), $vaults, new FinancialPrivacyStateService($pdo), new AuditLogger($pdo));
     $auth = new AuthContext(['id' => $userId, 'role' => 'member'], 'session', 'phase3-session-' . $suffix);
     $request = new App\Http\Request('POST', '/api/v1/me/encrypted-records', '', [], [], [], [], ['User-Agent' => 'phase3-record-test']);
-    $recordId = 'rec_' . str_repeat('a', 18);
+    $recordId = 'rec_' . str_repeat('Ab', 9);
+    $caseVariant = strtolower($recordId);
     $canary = 'PHASE3_PLAINTEXT_CANARY_' . $suffix;
     $envelope = ['vault_id' => 'vault_' . $suffix, 'record_id' => $recordId, 'envelope_version' => 1, 'record_revision' => 1, 'iv' => b64(str_repeat('i', 12)), 'ciphertext' => b64(random_bytes(48)), 'sync_sequence' => '0', 'deleted' => false];
     $created = $service->create($auth, ['envelope' => $envelope, 'idempotency_key' => 'mut_' . str_repeat('a', 18)], $request);
@@ -48,6 +49,11 @@ try {
     $changes = $service->sync($auth, '0', 10);
     if (count($changes['changes']) !== 1 || $changes['next_cursor'] !== '1') throw new RuntimeException('initial sync incorrect');
     $next = $envelope; $next['record_revision'] = 2; $next['ciphertext'] = b64(random_bytes(52));
+    $variantUpdate = array_replace($next, ['record_id' => $caseVariant]);
+    expectError(fn() => $service->get($auth, $caseVariant), 404, 'ENCRYPTED_RECORD_NOT_FOUND');
+    expectError(fn() => $service->update($auth, $caseVariant, ['expected_revision' => 1, 'envelope' => $variantUpdate, 'idempotency_key' => 'mut_' . str_repeat('q', 18)]), 404, 'ENCRYPTED_RECORD_NOT_FOUND');
+    expectError(fn() => $service->delete($auth, $caseVariant, ['expected_revision' => 1, 'idempotency_key' => 'mut_' . str_repeat('r', 18)]), 404, 'ENCRYPTED_RECORD_NOT_FOUND');
+    if ($service->get($auth, $recordId) !== $created) throw new RuntimeException('case-variant lookup changed the original record');
     $updated = $service->update($auth, $recordId, ['expected_revision' => 1, 'envelope' => $next, 'idempotency_key' => 'mut_' . str_repeat('b', 18)], $request);
     if ($updated['record_revision'] !== 2 || $updated['sync_sequence'] !== '2') throw new RuntimeException('update result incorrect');
     expectError(fn() => $service->update($auth, $recordId, ['expected_revision' => 1, 'envelope' => $next, 'idempotency_key' => 'mut_' . str_repeat('c', 18)]), 409, 'ENCRYPTED_RECORD_REVISION_CONFLICT');
@@ -72,6 +78,21 @@ try {
     foreach (['plaintext', 'amount', 'name', 'date', 'passphrase', 'recovery_secret', 'vault_key'] as $forbidden) if (in_array($forbidden, $columns, true)) throw new RuntimeException("forbidden encrypted-record column exists: {$forbidden}");
     $state = $pdo->prepare('SELECT financial_privacy_state FROM users WHERE id = :id'); $state->execute([':id' => $userId]); $stateRow = $state->fetch();
     if ($stateRow['financial_privacy_state'] !== 'encrypted') throw new RuntimeException('encrypted substrate changed encrypted authority state');
+
+    $variant = $service->create($auth, [
+        'envelope' => array_replace($envelope, ['record_id' => $caseVariant, 'ciphertext' => b64(random_bytes(48))]),
+        'idempotency_key' => 'mut_' . str_repeat('s', 18),
+    ]);
+    $originalTombstone = $service->get($auth, $recordId);
+    $liveVariant = $service->get($auth, $caseVariant);
+    if ($originalTombstone['record_id'] !== $recordId || $originalTombstone['deleted'] !== true
+        || $variant['record_id'] !== $caseVariant || $liveVariant !== $variant) {
+        throw new RuntimeException('case-distinct records did not retain their separate identities');
+    }
+    $caseChanges = $service->sync($auth, '2', 10)['changes'];
+    if (array_column($caseChanges, 'record_id') !== [$recordId, $caseVariant]) {
+        throw new RuntimeException('sync did not preserve exact record IDs');
+    }
     echo "Encrypted record substrate tests passed\n";
 } finally {
     $pdo->prepare('DELETE FROM audit_logs WHERE actor_user_id = :id')->execute([':id' => $userId]);

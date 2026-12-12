@@ -39,7 +39,7 @@ An active encrypted record contains:
 | Field | Rule |
 | --- | --- |
 | `vault_id` | Opaque Vault binding owned by the authenticated user. |
-| `record_id` | Opaque `rec_` identity; never reused after tombstoning. |
+| `record_id` | Opaque, case-sensitive `rec_` identity. Tombstoned IDs are reserved. |
 | `envelope_version` | Integer `1`. |
 | `record_revision` | Starts at `1` and advances by one for each accepted mutation. |
 | `iv` | Fresh 12-byte AES-GCM IV, Base64URL on the API. |

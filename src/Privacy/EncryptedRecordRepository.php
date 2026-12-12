@@ -44,7 +44,8 @@ final class EncryptedRecordRepository
         $stmt = $this->pdo->prepare('SELECT * FROM encrypted_financial_records WHERE user_id = :user_id AND record_id = :record_id LIMIT 1 FOR UPDATE');
         $stmt->execute([':user_id' => $userId, ':record_id' => $recordId]);
         $row = $stmt->fetch();
-        return is_array($row) ? $row : null;
+        // Require the authenticated identifier even before the collation migration is applied.
+        return is_array($row) && $row['record_id'] === $recordId ? $row : null;
     }
 
     /** @param array<string,mixed> $data */
@@ -106,6 +107,6 @@ final class EncryptedRecordRepository
         $stmt = $this->pdo->prepare('SELECT * FROM encrypted_financial_records WHERE user_id = :user_id AND record_id = :record_id LIMIT 1');
         $stmt->execute([':user_id' => $userId, ':record_id' => $recordId]);
         $row = $stmt->fetch();
-        return is_array($row) ? $row : null;
+        return is_array($row) && $row['record_id'] === $recordId ? $row : null;
     }
 }

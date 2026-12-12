@@ -260,7 +260,7 @@ CREATE TABLE encrypted_financial_records (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
   user_id BIGINT UNSIGNED NOT NULL,
   vault_id VARCHAR(64) NOT NULL,
-  record_id VARCHAR(96) NOT NULL,
+  record_id VARCHAR(96) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   envelope_version TINYINT UNSIGNED NOT NULL,
   record_revision BIGINT UNSIGNED NOT NULL,
   iv VARBINARY(16) NULL,

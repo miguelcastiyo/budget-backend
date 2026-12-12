@@ -179,7 +179,7 @@ try {
     echo "HTTP vault initialization passed\n";
 
     // 3. Encrypted record round trip and isolation from another account.
-    $recordId = 'rec_' . bin2hex(random_bytes(12));
+    $recordId = 'rec_A' . bin2hex(random_bytes(12));
     $ciphertext = b64url(random_bytes(48));
     $envelope = ['vault_id' => $vaultId, 'record_id' => $recordId, 'envelope_version' => 1, 'record_revision' => 1, 'iv' => b64url(str_repeat('i', 12)), 'ciphertext' => $ciphertext, 'sync_sequence' => '0', 'deleted' => false];
     $created = request('POST', '/me/encrypted-records', ['envelope' => $envelope, 'idempotency_key' => 'mut_' . bin2hex(random_bytes(12))], $cookie, $csrf);
@@ -187,6 +187,13 @@ try {
     $record = request('GET', '/me/encrypted-records/' . $recordId, null, $cookie);
     expectStatus($record, 200, 'record retrieval');
     check(($record[1]['ciphertext'] ?? '') === $ciphertext, 'ciphertext did not round trip');
+    $caseVariant = strtolower($recordId);
+    expectStatus(request('GET', '/me/encrypted-records/' . $caseVariant, null, $cookie), 404, 'case-variant record retrieval');
+    expectStatus(request('PUT', '/me/encrypted-records/' . $caseVariant, [
+        'expected_revision' => 1,
+        'envelope' => array_replace($envelope, ['record_id' => $caseVariant, 'record_revision' => 2]),
+        'idempotency_key' => 'mut_' . bin2hex(random_bytes(12)),
+    ], $cookie, $csrf), 404, 'case-variant record update');
 
     $batchEnvelope = array_replace($envelope, ['record_id' => 'rec_' . bin2hex(random_bytes(12))]);
     $batch = [
