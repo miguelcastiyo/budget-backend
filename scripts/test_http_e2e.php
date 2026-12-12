@@ -10,6 +10,17 @@ if (getenv('BACKEND_E2E_TEST') !== '1' || !preg_match('/^mysql:.*(?:^|;)dbname=b
 }
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/support/SoftwareAuthenticator.php';
+if (($argv[1] ?? '') === 'confirm-reset') {
+    $body = stream_get_contents(STDIN);
+    $request = new App\Http\Request('POST', '/api/v1/auth/password-reset/confirm', $body, [], [], [], [], []);
+    $response = App\Core\App::serve($request);
+    if ($response->status === 200 && (json_decode($response->body, true)['status'] ?? null) !== 'completed') {
+        throw new RuntimeException('Unexpected reset confirmation body');
+    }
+    echo $response->status;
+    exit;
+}
+
 $pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $root = dirname(__DIR__);
 $tmp = sys_get_temp_dir() . '/budget-http-e2e-' . bin2hex(random_bytes(8));
@@ -58,6 +69,37 @@ function rawRequest(string $method, string $fullPath, ?array $body = null, strin
 function expectStatus(array $response, int $status, string $context): void {
     check($response[0] === $status, $context . ': expected HTTP ' . $status . ', got ' . $response[0] . ' ' . json_encode($response[1]));
 }
+
+/** @return list<int> */
+function confirmResetsConcurrently(string $token, array $passwords): array {
+    $workers = [];
+    try {
+        foreach ($passwords as $password) {
+            $process = proc_open([PHP_BINARY, __FILE__, 'confirm-reset'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
+            if (!is_resource($process)) throw new RuntimeException('Could not start reset worker');
+            $workers[] = [$process, $pipes];
+        }
+        foreach ($workers as $index => [$process, $pipes]) {
+            fwrite($pipes[0], json_encode(['reset_token' => $token, 'password' => $passwords[$index]], JSON_THROW_ON_ERROR));
+            fclose($pipes[0]);
+        }
+        $statuses = [];
+        foreach ($workers as [$process, $pipes]) {
+            $status = stream_get_contents($pipes[1]);
+            check(preg_match('/^\d{3}$/', $status) === 1, 'Reset worker did not return a response status');
+            $statuses[] = (int) $status;
+        }
+        return $statuses;
+    } finally {
+        foreach ($workers as [$process, $pipes]) {
+            foreach ($pipes as $pipe) {
+                if (is_resource($pipe)) fclose($pipe);
+            }
+            proc_close($process);
+        }
+    }
+}
+
 function b64url(string $value): string { return rtrim(strtr(base64_encode($value), '+/', '-_'), '='); }
 function mailedToken(string $to, string $pattern): string {
     global $tmp;
@@ -226,6 +268,10 @@ try {
     expectStatus(request('DELETE', '/auth/invitations/' . $toRevoke[1]['invite_id'], null, $ownerCookie, $ownerCsrf), 204, 'invitation revoke');
     expectStatus(request('DELETE', '/auth/invitations/' . $toRevoke[1]['invite_id'], null, $ownerCookie, $ownerCsrf), 404, 'repeat revoke');
     expectStatus(request('GET', '/auth/invitations/preview?invite_token=' . rawurlencode($revokedToken)), 404, 'revoked invitation preview');
+    expectStatus(request('POST', '/auth/invitations/accept-password', ['invite_token' => $revokedToken, 'display_name' => 'Invitee', 'password' => $inviteePassword]), 404, 'revoked invitation acceptance');
+    $revokedAccount = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+    $revokedAccount->execute([$revokedEmail]);
+    check($revokedAccount->fetchColumn() === false, 'revoked invitation created an account');
     echo "HTTP invitation lifecycle passed\n";
 
     // 5. Session maintenance: CSRF refresh and reauthentication.
@@ -318,15 +364,21 @@ try {
     $resetRequested = request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]);
     expectStatus($resetRequested, 202, 'reset request');
     check(($resetRequested[1]['status'] ?? '') === 'accepted', 'unexpected reset request body');
+    $supersededToken = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
+    expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'replacement reset request');
     $resetToken = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
+    check($resetToken !== $supersededToken, 'replacement reset request reused a token');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $supersededToken, 'password' => 'new-password-123']), 422, 'superseded reset token');
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => 'nope', 'password' => 'new-password-123']), 422, 'unknown reset token');
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => str_repeat('a', 73)]), 422, 'over-length reset password');
-    $resetPassword = 'reset-password-' . $suffix;
-    $confirmed = request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]);
-    expectStatus($confirmed, 200, 'reset confirm');
-    check(($confirmed[1]['status'] ?? '') === 'completed', 'unexpected reset confirm body');
+    $resetPasswords = ['reset-password-a-' . $suffix, 'reset-password-b-' . $suffix];
+    $statuses = confirmResetsConcurrently($resetToken, $resetPasswords);
+    check($statuses === [200, 422] || $statuses === [422, 200], 'Concurrent reset confirmations must have one winner');
+    $resetPassword = $resetPasswords[array_search(200, $statuses, true)];
+    $rejectedPassword = $resetPasswords[array_search(422, $statuses, true)];
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]), 422, 'reset token reuse');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $inviteePassword]), 401, 'old password after reset');
+    expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $rejectedPassword]), 401, 'rejected password after reset');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]), 200, 'new password after reset');
     $resetMail = null;
     foreach (array_reverse(file($tmp . '/mail.log', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) as $line) {
@@ -336,7 +388,7 @@ try {
     check(is_array($resetMail) && str_contains((string) $resetMail['html'], 'name="color-scheme"') && str_contains((string) $resetMail['text'], 'This link expires in 30 minutes.'), 'reset email was not rendered with the mobile layout and relative expiry');
     echo "HTTP password reset passed\n";
 
-    // 7. Rate limiting tells the client how long to wait (5 reset requests per 10 minutes; 2 used above).
+    // 7. Rate limiting tells the client how long to wait.
     $limited = null;
     for ($i = 0; $i < 6 && $limited === null; $i++) {
         $attempt = request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']);

@@ -43,7 +43,7 @@ final class PasswordResetController
             'message' => 'If a password account exists for that email, a reset link has been sent.',
         ], 202);
 
-        $lookup = $this->pdo->prepare('SELECT id, email, display_name FROM users WHERE email = :email AND is_active = 1 LIMIT 1');
+        $lookup = $this->pdo->prepare('SELECT id, email FROM users WHERE email = :email AND is_active = 1 LIMIT 1');
         $lookup->execute([':email' => $email]);
         $user = $lookup->fetch();
 
@@ -61,6 +61,12 @@ final class PasswordResetController
 
         $this->pdo->beginTransaction();
         try {
+            $lockedUser = $this->lockActivePasswordUser((int) $user['id']);
+            if (!$lockedUser || $lockedUser['email'] !== $user['email']) {
+                $this->pdo->rollBack();
+                return $genericResponse;
+            }
+
             $cancelPending = $this->pdo->prepare(
                 "UPDATE password_reset_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'pending'"
             );
@@ -77,10 +83,10 @@ final class PasswordResetController
             ]);
 
             $this->sendPasswordResetEmail(
-                toEmail: (string) $user['email'],
+                toEmail: (string) $lockedUser['email'],
                 resetToken: $resetToken,
                 expiresAt: $expiresAt,
-                displayName: (string) $user['display_name']
+                displayName: (string) $lockedUser['display_name']
             );
 
             $this->audit->record(
@@ -121,50 +127,50 @@ final class PasswordResetController
         }
 
         PasswordPolicy::assertAcceptable($password);
-        $resetTokenHash = Str::hashSha256($resetToken);
-
         $stmt = $this->pdo->prepare(
-            "SELECT
-                prr.id,
-                prr.request_id,
-                prr.user_id,
-                u.email
-             FROM password_reset_requests prr
-             JOIN users u ON u.id = prr.user_id
-             WHERE prr.reset_token_hash = :reset_token_hash
-               AND prr.status = 'pending'
-               AND prr.expires_at > UTC_TIMESTAMP()
-               AND u.is_active = 1
-               AND EXISTS (SELECT 1 FROM password_credentials pc WHERE pc.user_id = u.id)
+            "SELECT id, request_id, user_id
+             FROM password_reset_requests
+             WHERE reset_token_hash = :reset_token_hash AND status = 'pending' AND expires_at > UTC_TIMESTAMP()
              LIMIT 1"
         );
-        $stmt->execute([':reset_token_hash' => $resetTokenHash]);
+        $stmt->execute([':reset_token_hash' => Str::hashSha256($resetToken)]);
         $row = $stmt->fetch();
-
         if (!$row) {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Password reset link is invalid or expired');
         }
+        $userId = (int) $row['user_id'];
+        $passwordHash = PasswordPolicy::hash($password);
 
         $this->pdo->beginTransaction();
         try {
-            $passwordHash = PasswordPolicy::hash($password);
-            $this->passwords->updateHash((int) $row['user_id'], $passwordHash);
+            $user = $this->lockActivePasswordUser($userId);
+            if (!$user) {
+                throw new HttpException(422, 'VALIDATION_ERROR', 'Password reset link is invalid or expired');
+            }
 
-            $markUsed = $this->pdo->prepare("UPDATE password_reset_requests SET status = 'used', used_at = UTC_TIMESTAMP() WHERE id = :id");
+            $markUsed = $this->pdo->prepare(
+                "UPDATE password_reset_requests
+                 SET status = 'used', used_at = UTC_TIMESTAMP()
+                 WHERE id = :id AND status = 'pending' AND expires_at > UTC_TIMESTAMP()"
+            );
             $markUsed->execute([':id' => $row['id']]);
+            if ($markUsed->rowCount() !== 1) {
+                throw new HttpException(422, 'VALIDATION_ERROR', 'Password reset link is invalid or expired');
+            }
 
+            $this->passwords->updateHash($userId, $passwordHash);
             $revokeSessions = $this->pdo->prepare('UPDATE user_sessions SET revoked_at = UTC_TIMESTAMP() WHERE user_id = :user_id AND revoked_at IS NULL');
-            $revokeSessions->execute([':user_id' => $row['user_id']]);
+            $revokeSessions->execute([':user_id' => $userId]);
 
             $this->audit->record(
                 $request,
-                (int) $row['user_id'],
+                $userId,
                 'system',
                 'profile.password_reset_completed',
                 'user',
-                (string) $row['user_id'],
+                (string) $userId,
                 [
-                    'email' => (string) $row['email'],
+                    'email' => (string) $user['email'],
                     'reset_request_id' => (string) $row['request_id'],
                     'sessions_revoked' => $revokeSessions->rowCount(),
                 ]
@@ -182,6 +188,19 @@ final class PasswordResetController
             'status' => 'completed',
             'message' => 'Password has been reset. Sign in with your new password.',
         ]);
+    }
+
+    /** Serialize reset issuance and confirmation on the account row before touching reset requests. */
+    private function lockActivePasswordUser(int $userId): array|false
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT u.email, u.display_name FROM users u
+             WHERE u.id = :id AND u.is_active = 1
+             AND EXISTS (SELECT 1 FROM password_credentials pc WHERE pc.user_id = u.id)
+             FOR UPDATE'
+        );
+        $stmt->execute([':id' => $userId]);
+        return $stmt->fetch();
     }
 
     private function sendPasswordResetEmail(string $toEmail, string $resetToken, string $expiresAt, string $displayName): void

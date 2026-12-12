@@ -144,6 +144,21 @@ try {
     check(($identities->findByProviderSubject('google', "sub-new-{$suffix}")['user_id'] ?? null) == $newUser, 'invite sign-up did not link Google');
     check(inviteStatus($pdo, $newInvite) === 'accepted' && sessionCount($pdo, $newUser) === 1, 'invite not accepted or no session issued');
 
+    // An invitation's final transition must reject an expired or revoked row.
+    $invitations = new InvitationRepository($pdo);
+    foreach ([
+        'expired' => 'expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)',
+        'revoked' => "status = 'revoked'",
+    ] as $state => $change) {
+        $email = "google-{$state}-{$suffix}@example.test";
+        $token = invite($pdo, $inviter, $email);
+        $row = $invitations->findActiveByToken($token);
+        $pdo->prepare("UPDATE invitations SET {$change} WHERE id = :id")->execute([':id' => $row['id']]);
+        fails(fn() => $invitations->markAccepted((int) $row['id'], $newUser), 404, 'NOT_FOUND', "final transition for {$state} invite");
+        fails(fn() => signIn($controller, googleToken($signingKey, "sub-{$state}-{$suffix}", $email), $token), 404, 'NOT_FOUND', "Google sign-up with {$state} invite");
+        check($identities->findByProviderSubject('google', "sub-{$state}-{$suffix}") === false, "{$state} invite linked a Google identity");
+    }
+
     // 7. A linked identity on a deactivated account cannot sign in.
     $pdo->prepare('UPDATE users SET is_active = 0 WHERE id = :id')->execute([':id' => $linked]);
     fails(fn() => signIn($controller, googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail)), 401, 'UNAUTHENTICATED', 'inactive linked account');

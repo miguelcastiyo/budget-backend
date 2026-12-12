@@ -105,34 +105,33 @@ final class SessionController
             throw new HttpException(401, 'UNAUTHENTICATED', 'User must be invited before signing in');
         }
 
-        $invitation = $this->invitations->findActiveByToken($inviteToken);
-        if (strtolower((string) $invitation['email']) !== strtolower((string) $googleIdentity['email'])) {
-            throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
-        }
-
-        // This Google subject is linked to no account (linked subjects signed in
-        // above). An existing account for the email must sign in with its own
-        // methods and link Google from settings; an invite never links it here.
-        $existingByEmail = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-        $existingByEmail->execute([':email' => strtolower((string) $googleIdentity['email'])]);
-        if ($existingByEmail->fetch()) {
-            throw new HttpException(409, 'CONFLICT', 'An account already exists for this email');
-        }
-
+        $email = strtolower((string) $googleIdentity['email']);
         $this->pdo->beginTransaction();
         try {
+            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
+            if (strtolower((string) $invitation['email']) !== $email) {
+                throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
+            }
+
+            // An existing account must sign in and link Google from settings.
+            $existingByEmail = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
+            $existingByEmail->execute([':email' => $email]);
+            if ($existingByEmail->fetch()) {
+                throw new HttpException(409, 'CONFLICT', 'An account already exists for this email');
+            }
+
             $insertUser = $this->pdo->prepare(
                 'INSERT INTO users (email, display_name, avatar_url, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, :avatar_url, 1, :role, \'vault_setup_required\')'
             );
             $insertUser->execute([
-                ':email' => strtolower((string) $googleIdentity['email']),
+                ':email' => $email,
                 ':display_name' => (string) $invitation['invitee_name'],
                 ':avatar_url' => $googleAvatarUrl,
                 ':role' => (string) $invitation['role'],
             ]);
 
             $userId = (int) $this->pdo->lastInsertId();
-            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], strtolower((string) $googleIdentity['email']), true);
+            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], $email, true);
             $this->invitations->markAccepted((int) $invitation['id'], $userId);
             $this->audit->record(
                 $request,
@@ -143,7 +142,7 @@ final class SessionController
                 (string) $invitation['invite_id'],
                 [
                     'accepted_user_id' => (string) $userId,
-                    'email' => strtolower((string) $googleIdentity['email']),
+                    'email' => $email,
                     'role' => (string) $invitation['role'],
                     'auth_method' => 'google',
                 ]

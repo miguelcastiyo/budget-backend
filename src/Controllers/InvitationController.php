@@ -371,17 +371,17 @@ SQL;
             ]);
         }
 
-        $invitation = $this->invitations->findActiveByToken($inviteToken);
-        $email = (string) $invitation['email'];
-
-        $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-        $exists->execute([':email' => $email]);
-        if ($exists->fetch()) {
-            throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
-        }
-
         $this->pdo->beginTransaction();
         try {
+            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
+            $email = (string) $invitation['email'];
+
+            $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
+            $exists->execute([':email' => $email]);
+            if ($exists->fetch()) {
+                throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
+            }
+
             $insertUser = $this->pdo->prepare(
                 'INSERT INTO users (email, display_name, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, 1, :role, \'vault_setup_required\')'
             );
@@ -442,41 +442,38 @@ SQL;
         }
 
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
-        $invitation = $this->invitations->findActiveByToken($inviteToken);
         $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
-
-        if (strtolower((string) $invitation['email']) !== strtolower($googleIdentity['email'])) {
-            throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
-        }
-
-        $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-        $exists->execute([':email' => strtolower($googleIdentity['email'])]);
-        if ($exists->fetch()) {
-            throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
-        }
-
-        $resolvedDisplayName = $displayName !== ''
-            ? $displayName
-            : $this->resolveGoogleDisplayName(
-                $googleIdentity['name'] ?? null,
-                strtolower((string) $googleIdentity['email']),
-                (string) $invitation['invitee_name']
-            );
+        $email = strtolower($googleIdentity['email']);
 
         $this->pdo->beginTransaction();
         try {
+            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
+            if (strtolower((string) $invitation['email']) !== $email) {
+                throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
+            }
+
+            $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
+            $exists->execute([':email' => $email]);
+            if ($exists->fetch()) {
+                throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
+            }
+
+            $resolvedDisplayName = $displayName !== ''
+                ? $displayName
+                : $this->resolveGoogleDisplayName($googleIdentity['name'] ?? null, $email, (string) $invitation['invitee_name']);
+
             $insertUser = $this->pdo->prepare(
                 'INSERT INTO users (email, display_name, avatar_url, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, :avatar_url, 1, :role, \'vault_setup_required\')'
             );
             $insertUser->execute([
-                ':email' => strtolower($googleIdentity['email']),
+                ':email' => $email,
                 ':display_name' => $resolvedDisplayName,
                 ':avatar_url' => $googleAvatarUrl,
                 ':role' => (string) $invitation['role'],
             ]);
 
             $userId = (int) $this->pdo->lastInsertId();
-            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], strtolower((string) $googleIdentity['email']), true);
+            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], $email, true);
             $this->invitations->markAccepted((int) $invitation['id'], $userId);
             $this->audit->record(
                 $request,
@@ -487,7 +484,7 @@ SQL;
                 (string) $invitation['invite_id'],
                 [
                     'accepted_user_id' => (string) $userId,
-                    'email' => strtolower((string) $googleIdentity['email']),
+                    'email' => $email,
                     'role' => (string) $invitation['role'],
                     'auth_method' => 'google',
                 ]
