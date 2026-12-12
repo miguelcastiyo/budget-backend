@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Auth\AuthContext;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
@@ -20,6 +21,7 @@ use App\Support\Str;
 use App\Support\UserProfileRules;
 use App\Privacy\RecentAuthGuard;
 use PDO;
+use PDOException;
 
 final class ProfileController
 {
@@ -164,9 +166,7 @@ final class ProfileController
     public function requestEmailChange(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request);
-        if (!$this->hasPasswordCredential($ctx->userId())) {
-            throw new HttpException(403, 'FORBIDDEN', 'Email can only be changed for password users');
-        }
+        $this->recentAuth->requireRecentInteractiveSession($ctx);
 
         $payload = $request->json();
         $newEmail = strtolower(trim((string) ($payload['new_email'] ?? '')));
@@ -174,12 +174,6 @@ final class ProfileController
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                 ['field' => 'new_email', 'message' => 'must be a valid email'],
             ]);
-        }
-
-        $emailExists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-        $emailExists->execute([':email' => $newEmail]);
-        if ($emailExists->fetch()) {
-            throw new HttpException(409, 'CONFLICT', 'Email already in use');
         }
 
         $requestId = Str::randomId('emc');
@@ -190,6 +184,13 @@ final class ProfileController
 
         $this->pdo->beginTransaction();
         try {
+            $currentEmail = $this->lockEmailChangeAccount($ctx);
+            $emailExists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
+            $emailExists->execute([':email' => $newEmail]);
+            if ($emailExists->fetch()) {
+                throw new HttpException(409, 'CONFLICT', 'Email already in use');
+            }
+
             $stmt = $this->pdo->prepare(
                 "INSERT INTO email_change_requests (request_id, user_id, new_email, verification_code_hash, status, expires_at) VALUES (:request_id, :user_id, :new_email, :verification_code_hash, 'verification_pending', :expires_at)"
             );
@@ -220,7 +221,7 @@ final class ProfileController
                 'email_change_request',
                 $requestId,
                 [
-                    'current_email' => (string) $ctx->user['email'],
+                    'current_email' => $currentEmail,
                     'new_email' => $newEmail,
                     'expires_at' => $expiresAt,
                 ]
@@ -243,9 +244,7 @@ final class ProfileController
     public function verifyEmailChange(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request);
-        if (!$this->hasPasswordCredential($ctx->userId())) {
-            throw new HttpException(403, 'FORBIDDEN', 'Email can only be changed for password users');
-        }
+        $this->recentAuth->requireRecentInteractiveSession($ctx);
 
         $payload = $request->json();
         $requestId = trim((string) ($payload['email_change_id'] ?? ''));
@@ -255,43 +254,62 @@ final class ProfileController
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
 
-        $stmt = $this->pdo->prepare(
-            "SELECT id, new_email, verification_code_hash FROM email_change_requests WHERE request_id = :request_id AND user_id = :user_id AND status = 'verification_pending' AND expires_at > UTC_TIMESTAMP() LIMIT 1"
-        );
-        $stmt->execute([
-            ':request_id' => $requestId,
-            ':user_id' => $ctx->userId(),
-        ]);
-        $row = $stmt->fetch();
-
-        if (!$row) {
-            throw new HttpException(404, 'NOT_FOUND', 'Email change request not found or expired');
-        }
-
-        if (!hash_equals((string) $row['verification_code_hash'], Str::hashSha256($verificationCode))) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Invalid verification code');
-        }
-
+        $userId = $ctx->userId();
         $this->pdo->beginTransaction();
         try {
-            $updateUser = $this->pdo->prepare('UPDATE users SET email = :email, email_verified = 1 WHERE id = :id');
-            $updateUser->execute([
-                ':email' => (string) $row['new_email'],
-                ':id' => $ctx->userId(),
-            ]);
+            $currentEmail = $this->lockEmailChangeAccount($ctx);
+            $stmt = $this->pdo->prepare(
+                "SELECT id, new_email, verification_code_hash FROM email_change_requests
+                 WHERE request_id = :request_id AND user_id = :user_id
+                   AND status = 'verification_pending' AND expires_at > UTC_TIMESTAMP()
+                 LIMIT 1 FOR UPDATE"
+            );
+            $stmt->execute([':request_id' => $requestId, ':user_id' => $userId]);
+            $row = $stmt->fetch();
+            if (!$row) {
+                throw new HttpException(404, 'NOT_FOUND', 'Email change request not found or expired');
+            }
+            if (!hash_equals((string) $row['verification_code_hash'], Str::hashSha256($verificationCode))) {
+                throw new HttpException(422, 'VALIDATION_ERROR', 'Invalid verification code');
+            }
 
-            $updateReq = $this->pdo->prepare("UPDATE email_change_requests SET status = 'verified', verified_at = UTC_TIMESTAMP() WHERE id = :id");
+            $updateReq = $this->pdo->prepare(
+                "UPDATE email_change_requests SET status = 'verified', verified_at = UTC_TIMESTAMP()
+                 WHERE id = :id AND status = 'verification_pending' AND expires_at > UTC_TIMESTAMP()"
+            );
             $updateReq->execute([':id' => $row['id']]);
+            if ($updateReq->rowCount() !== 1) {
+                throw new HttpException(404, 'NOT_FOUND', 'Email change request not found or expired');
+            }
+
+            $updateUser = $this->pdo->prepare('UPDATE users SET email = :email, email_verified = 1 WHERE id = :id');
+            try {
+                $updateUser->execute([':email' => (string) $row['new_email'], ':id' => $userId]);
+            } catch (PDOException $e) {
+                if (($e->errorInfo[1] ?? null) === 1062) {
+                    throw new HttpException(409, 'CONFLICT', 'Email already in use');
+                }
+                throw $e;
+            }
+
+            $cancelEmailChanges = $this->pdo->prepare(
+                "UPDATE email_change_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'verification_pending'"
+            );
+            $cancelEmailChanges->execute([':user_id' => $userId]);
+            $cancelPasswordResets = $this->pdo->prepare(
+                "UPDATE password_reset_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'pending'"
+            );
+            $cancelPasswordResets->execute([':user_id' => $userId]);
 
             $this->audit->record(
                 $request,
-                $ctx->userId(),
+                $userId,
                 $ctx->authType,
                 'profile.email_changed',
                 'user',
-                (string) $ctx->userId(),
+                (string) $userId,
                 [
-                    'previous_email' => (string) $ctx->user['email'],
+                    'previous_email' => $currentEmail,
                     'new_email' => (string) $row['new_email'],
                     'email_change_id' => $requestId,
                 ]
@@ -381,6 +399,34 @@ final class ProfileController
     }
 
     private function hasPasswordCredential(int $userId): bool { return $this->methods->hasPassword($userId); }
+
+    /** Use the same account-first lock order as password reset. */
+    private function lockEmailChangeAccount(AuthContext $auth): string
+    {
+        $userId = $auth->userId();
+        $account = $this->pdo->prepare('SELECT email FROM users WHERE id = :id AND is_active = 1 FOR UPDATE');
+        $account->execute([':id' => $userId]);
+        $email = $account->fetchColumn();
+        if ($email === false) {
+            throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
+        }
+        if (!$this->hasPasswordCredential($userId)) {
+            throw new HttpException(403, 'FORBIDDEN', 'Email can only be changed for password users');
+        }
+
+        $session = $this->pdo->prepare(
+            'SELECT last_authenticated_at AS session_last_authenticated_at, created_at AS session_created_at
+             FROM user_sessions WHERE session_id = :session_id AND user_id = :user_id
+               AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP() FOR UPDATE'
+        );
+        $session->execute([':session_id' => $auth->sessionId, ':user_id' => $userId]);
+        $sessionState = $session->fetch();
+        if ($sessionState === false) {
+            throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
+        }
+        $this->recentAuth->requireRecentInteractiveSession(new AuthContext($sessionState + $auth->user, $auth->authType, $auth->sessionId));
+        return (string) $email;
+    }
 
     /** @param array<string,mixed> $user */
     private function profileFromAuth(array $user): array

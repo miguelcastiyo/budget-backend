@@ -593,6 +593,7 @@ Request:
 
 Rules:
 - Allowed only when a password credential exists.
+- Requires recent interactive authentication. A stale session returns `403 RECENT_AUTH_REQUIRED`.
 - Sends verification code to `new_email`.
 - Does not update email yet.
 - Rate limited.
@@ -617,7 +618,8 @@ Request:
 ```
 
 Rules:
-- Email is updated only on successful code verification.
+- Requires recent interactive authentication. A stale session returns `403 RECENT_AUTH_REQUIRED`.
+- A successful confirmation changes the email, consumes the code, and cancels any other pending email-change requests and password-reset links in one transaction.
 - Rate limited.
 
 Response `200`:

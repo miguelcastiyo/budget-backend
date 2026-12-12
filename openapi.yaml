@@ -1260,7 +1260,7 @@ paths:
     post:
       tags: [Profile]
       summary: Request email change (password users only)
-      description: Rate limited.
+      description: Requires recent interactive authentication and a password credential. Rate limited.
       parameters:
         - $ref: '#/components/parameters/XCsrfToken'
       requestBody:
@@ -1280,6 +1280,8 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
 
@@ -1287,7 +1289,7 @@ paths:
     post:
       tags: [Profile]
       summary: Verify email change code
-      description: Rate limited.
+      description: Requires recent interactive authentication. A successful change consumes the code and cancels other pending email changes and password resets. Rate limited.
       parameters:
         - $ref: '#/components/parameters/XCsrfToken'
       requestBody:
@@ -1307,6 +1309,10 @@ paths:
           $ref: '#/components/responses/UnauthorizedError'
         '403':
           $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
 

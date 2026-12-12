@@ -35,6 +35,7 @@ putenv('MAIL_LOG_PATH=' . $tmp . '/mail.log');
 putenv('WEBAUTHN_RP_ID=localhost');
 putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('RATE_LIMIT_AUTH_MAX=20');
+putenv('RECENT_AUTH_WINDOW_SECONDS=900');
 $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 if (!$socket) throw new RuntimeException("Cannot reserve HTTP port: {$error}");
 $address = stream_socket_get_name($socket, false);
@@ -396,7 +397,8 @@ try {
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]), 422, 'reset token reuse');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $inviteePassword]), 401, 'old password after reset');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $rejectedPassword]), 401, 'rejected password after reset');
-    expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]), 200, 'new password after reset');
+    $resetLogin = request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]);
+    expectStatus($resetLogin, 200, 'new password after reset');
     $resetMail = null;
     foreach (array_reverse(file($tmp . '/mail.log', FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) as $line) {
         $entry = json_decode($line, true);
@@ -404,6 +406,49 @@ try {
     }
     check(is_array($resetMail) && str_contains((string) $resetMail['html'], 'name="color-scheme"') && str_contains((string) $resetMail['text'], 'This link expires in 30 minutes.'), 'reset email was not rendered with the mobile layout and relative expiry');
     echo "HTTP password reset passed\n";
+
+    // A recovery-email change needs recent authentication at both steps.
+    $resetCookie = $resetLogin[2];
+    $resetCsrf = $resetLogin[1]['session']['csrf_token'];
+    $resetSessionId = $resetLogin[1]['session']['session_id'];
+    $ageAuth = $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR) WHERE session_id = ?');
+    $newEmail = 'updated-' . $suffix . '@example.test';
+    $emailChange = ['new_email' => $newEmail];
+    $ageAuth->execute([$resetSessionId]);
+    $staleRequest = request('POST', '/me/email-change/request', $emailChange, $resetCookie, $resetCsrf);
+    expectStatus($staleRequest, 403, 'email change request with stale authentication');
+    check(($staleRequest[1]['error']['code'] ?? '') === 'RECENT_AUTH_REQUIRED', 'email change request did not require reauthentication');
+
+    $reauthenticate = ['method' => 'password', 'password' => $resetPassword];
+    expectStatus(request('POST', '/auth/sessions/reauth', $reauthenticate, $resetCookie, $resetCsrf), 200, 'reauthenticate to request email change');
+    expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'issue a reset link to the old email');
+    $oldEmailReset = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
+    $priorEmail = 'pending-' . $suffix . '@example.test';
+    $priorRequest = request('POST', '/me/email-change/request', ['new_email' => $priorEmail], $resetCookie, $resetCsrf);
+    expectStatus($priorRequest, 202, 'first email change request');
+    $priorCode = mailedToken($priorEmail, '/^(\d{6})$/m');
+    $emailRequested = request('POST', '/me/email-change/request', $emailChange, $resetCookie, $resetCsrf);
+    expectStatus($emailRequested, 202, 'email change request');
+    $verification = [
+        'email_change_id' => $emailRequested[1]['email_change_id'],
+        'verification_code' => mailedToken($newEmail, '/^(\d{6})$/m'),
+    ];
+
+    $ageAuth->execute([$resetSessionId]);
+    $staleVerify = request('POST', '/me/email-change/verify', $verification, $resetCookie, $resetCsrf);
+    expectStatus($staleVerify, 403, 'email change verification with stale authentication');
+    check(($staleVerify[1]['error']['code'] ?? '') === 'RECENT_AUTH_REQUIRED', 'email verification did not require reauthentication');
+    expectStatus(request('POST', '/auth/sessions/reauth', $reauthenticate, $resetCookie, $resetCsrf), 200, 'reauthenticate to verify email change');
+    $verified = request('POST', '/me/email-change/verify', $verification, $resetCookie, $resetCsrf);
+    expectStatus($verified, 200, 'verify email change');
+    check($verified[1] === ['email' => $newEmail, 'email_verified' => true], 'email change did not return the verified address');
+    expectStatus(request('POST', '/me/email-change/verify', $verification, $resetCookie, $resetCsrf), 404, 'used email change code');
+    expectStatus(request('POST', '/me/email-change/verify', [
+        'email_change_id' => $priorRequest[1]['email_change_id'], 'verification_code' => $priorCode,
+    ], $resetCookie, $resetCsrf), 404, 'other pending email change code');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $oldEmailReset, 'password' => $rejectedPassword]), 422, 'old email password reset link after the address changes');
+    expectStatus(request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]), 200, 'sign-in with the new email');
+    echo "HTTP email change security passed\n";
 
     // 7. Rate limiting tells the client how long to wait.
     $limited = null;
