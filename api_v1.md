@@ -2322,7 +2322,11 @@ picked). Registration failures are `422 WEBAUTHN_CHALLENGE_INVALID` or
 `409 PASSKEY_LIMIT_REACHED` (10 per user) are conflicts.
 
 `GET /api/v1/me/devices` lists coarse device metadata grouped by the opaque
-client-generated `device_id`. `DELETE /api/v1/me/devices/{device_id}` is
+client-generated `device_id`. A device is `active` when it has an unexpired,
+unrevoked session, and its metadata comes from its most recent active session.
+Otherwise its most recent session determines whether it is `expired` or
+`revoked`. Quick Unlock enrollment is reported separately.
+`DELETE /api/v1/me/devices/{device_id}` is
 session-only and recent-auth-protected and transactionally revokes every
 session and Quick Unlock credential for that device. Sign-out revokes only
 the current session; removing a device is the stronger operation. Revocation

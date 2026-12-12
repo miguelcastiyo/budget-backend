@@ -192,6 +192,7 @@ paths:
     get:
       tags: [Profile]
       summary: List coarse Budget devices with minimal Quick Unlock status
+      description: A device is active when it has an unexpired, unrevoked session. Otherwise its most recent session determines whether it is expired or revoked. Quick Unlock enrollment is reported separately.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '200': {description: Device list without credential internals}

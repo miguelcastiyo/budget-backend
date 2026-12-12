@@ -334,6 +334,39 @@ try {
     check($notRenewed[2] === '', 'session cookie re-sent inside the last-seen interval');
     echo "HTTP session maintenance passed\n";
 
+    // Device status uses the session's expiry and revocation, even on a device with several sessions.
+    $expiredDevice = 'dev_expired_' . $suffix;
+    $revokedDevice = 'dev_revoked_' . $suffix;
+    $mixedDevice = 'dev_mixed_' . $suffix;
+    $expiredAt = gmdate('Y-m-d H:i:s', time() - 60);
+    $activeUntil = gmdate('Y-m-d H:i:s', time() + 3600);
+    $earlierActivity = gmdate('Y-m-d H:i:s', time() - 1800);
+    $laterActivity = gmdate('Y-m-d H:i:s', time() - 120);
+    $insertDeviceSession = $pdo->prepare(
+        "INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, client_type, user_agent, last_seen_at, expires_at, revoked_at)
+         VALUES (?, ?, ?, ?, 'web', ?, ?, ?, ?)"
+    );
+    foreach ([
+        [$expiredDevice, 'Safari', $laterActivity, $expiredAt, null],
+        [$revokedDevice, 'Safari', $laterActivity, $activeUntil, $expiredAt],
+        [$mixedDevice, 'Safari', $earlierActivity, $activeUntil, null],
+        [$mixedDevice, 'Chrome', $laterActivity, $expiredAt, null],
+    ] as $fixture) {
+        [$deviceId, $userAgent, $lastSeenAt, $expiresAt, $revokedAt] = $fixture;
+        $insertDeviceSession->execute([
+            'ses_device_' . bin2hex(random_bytes(10)), $accepted[1]['user']['id'], $deviceId,
+            bin2hex(random_bytes(32)), $userAgent, $lastSeenAt, $expiresAt, $revokedAt,
+        ]);
+    }
+    $devices = request('GET', '/me/devices', null, $inviteeCookie);
+    expectStatus($devices, 200, 'device list');
+    $byDevice = array_column($devices[1]['items'], null, 'device_id');
+    check(($byDevice[$expiredDevice]['status'] ?? null) === 'expired' && $byDevice[$expiredDevice]['revoked_at'] === null, 'expired session has the wrong device status');
+    check(($byDevice[$revokedDevice]['status'] ?? null) === 'revoked' && $byDevice[$revokedDevice]['revoked_at'] === $expiredAt, 'revoked session has the wrong device status');
+    check(($byDevice[$mixedDevice]['status'] ?? null) === 'active' && $byDevice[$mixedDevice]['expires_at'] === $activeUntil
+        && $byDevice[$mixedDevice]['label'] === 'Safari', 'device did not expose the metadata of its live session');
+    echo "HTTP device session status passed\n";
+
     // 5b. Passkeys: register on a recently authenticated session, sign in with one
     // assertion (no email or password), re-authenticate, remove.
     $passkey = new SoftwareAuthenticator();

@@ -21,11 +21,49 @@ final class DeviceController
     public function list(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request);
-        $stmt = $this->pdo->prepare('SELECT device_id, session_id, client_type, user_agent, created_at, last_seen_at, expires_at, revoked_at FROM user_sessions WHERE user_id = :user_id ORDER BY COALESCE(last_seen_at, created_at) DESC, id DESC');
+        $stmt = $this->pdo->prepare(
+            "SELECT device_id, client_type, user_agent, created_at, last_seen_at, expires_at, revoked_at,
+                    CASE
+                        WHEN revoked_at IS NOT NULL THEN 'revoked'
+                        WHEN expires_at > CURRENT_TIMESTAMP THEN 'active'
+                        ELSE 'expired'
+                    END AS status
+             FROM user_sessions WHERE user_id = :user_id
+             ORDER BY COALESCE(last_seen_at, created_at) DESC, id DESC"
+        );
         $stmt->execute([':user_id' => $ctx->userId()]);
-        $groups=[]; foreach($stmt->fetchAll() as $row){$id=(string)$row['device_id']; if(!isset($groups[$id])){$groups[$id]=$row;$groups[$id]['has_active']=false;} if($row['revoked_at']===null)$groups[$id]['has_active']=true; if(($row['last_seen_at']??$row['created_at'])>($groups[$id]['last_seen_at']??$groups[$id]['created_at'])){$active=$groups[$id]['has_active'];$groups[$id]=$row;$groups[$id]['has_active']=$active;}}
-        $quick=$this->pdo->prepare('SELECT DISTINCT device_id FROM vault_quick_unlock_credentials WHERE user_id=:u AND status="active"');$quick->execute([':u'=>$ctx->userId()]);$quickIds=array_fill_keys(array_map('strval',$quick->fetchAll(PDO::FETCH_COLUMN)),true);$currentDevice=$ctx->deviceId ?: $ctx->sessionId;
-        $items=array_map(static function(array $row)use($quickIds,$currentDevice):array{$active=(bool)$row['has_active'];return ['id'=>(string)$row['device_id'],'device_id'=>(string)$row['device_id'],'client_type'=>(string)$row['client_type'],'label'=>self::label((string)($row['user_agent']??''),(string)$row['client_type']),'created_at'=>(string)$row['created_at'],'last_seen_at'=>$row['last_seen_at']===null?null:(string)$row['last_seen_at'],'expires_at'=>(string)$row['expires_at'],'revoked_at'=>$active?null:((string)($row['revoked_at']??'')),'is_current'=>$currentDevice===(string)$row['device_id'],'status'=>$active?'active':'revoked','quick_unlock'=>['status'=>isset($quickIds[(string)$row['device_id']])?'enabled':'not_enabled']];},array_values($groups));
+
+        $groups = [];
+        foreach ($stmt as $row) {
+            $id = (string) $row['device_id'];
+            // Prefer the most recent live session when a device has one.
+            if (!isset($groups[$id]) || ($groups[$id]['status'] !== 'active' && $row['status'] === 'active')) {
+                $groups[$id] = $row;
+            }
+        }
+
+        $quick = $this->pdo->prepare("SELECT DISTINCT device_id FROM vault_quick_unlock_credentials WHERE user_id = :user_id AND status = 'active'");
+        $quick->execute([':user_id' => $ctx->userId()]);
+        $quickIds = array_fill_keys($quick->fetchAll(PDO::FETCH_COLUMN), true);
+        $currentDevice = $ctx->deviceId ?: $ctx->sessionId;
+
+        $items = array_map(static function (array $row) use ($quickIds, $currentDevice): array {
+            $id = (string) $row['device_id'];
+            $clientType = (string) $row['client_type'];
+            return [
+                'id' => $id,
+                'device_id' => $id,
+                'client_type' => $clientType,
+                'label' => self::label((string) ($row['user_agent'] ?? ''), $clientType),
+                'created_at' => (string) $row['created_at'],
+                'last_seen_at' => $row['last_seen_at'],
+                'expires_at' => (string) $row['expires_at'],
+                'revoked_at' => $row['revoked_at'],
+                'is_current' => $currentDevice === $id,
+                'status' => (string) $row['status'],
+                'quick_unlock' => ['status' => isset($quickIds[$id]) ? 'enabled' : 'not_enabled'],
+            ];
+        }, array_values($groups));
         return Response::json(['items' => $items]);
     }
 
