@@ -395,6 +395,7 @@ try {
     $resetPassword = $resetPasswords[array_search(200, $statuses, true)];
     $rejectedPassword = $resetPasswords[array_search(422, $statuses, true)];
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $resetToken, 'password' => $resetPassword]), 422, 'reset token reuse');
+    expectStatus(request('GET', '/me', null, $inviteeCookie), 401, 'session issued before password reset');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $inviteePassword]), 401, 'old password after reset');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $rejectedPassword]), 401, 'rejected password after reset');
     $resetLogin = request('POST', '/auth/sessions/password', ['email' => $inviteeEmail, 'password' => $resetPassword]);

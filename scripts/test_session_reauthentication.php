@@ -17,18 +17,31 @@ require __DIR__ . '/../src/bootstrap.php';
 
 use App\Auth\InvitationRepository;
 use App\Auth\SessionIssuer;
+use App\Controllers\PasswordResetController;
 use App\Controllers\SessionController;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
 use App\Auth\PasswordCredentialRepository;
 use App\Core\Config;
+use App\Database\Connection;
 use App\Http\HttpException;
 use App\Http\Request;
+use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
 
-$pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
+$pdo = new class($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]) extends PDO {
+    public ?Closure $beforeTransaction = null;
+
+    public function beginTransaction(): bool
+    {
+        $callback = $this->beforeTransaction;
+        $this->beforeTransaction = null;
+        $callback?->__invoke();
+        return parent::beginTransaction();
+    }
+};
 $config = Config::load(dirname(__DIR__));
 $suffix = bin2hex(random_bytes(6));
 $email = "reauth-{$suffix}@example.test";
@@ -166,9 +179,44 @@ try {
     if (!is_array($nativeState) || in_array($nativeState['last_authenticated_at'], [null, $backdated], true) || $nativeState['revoked_at'] !== null) throw new RuntimeException('native reauthentication did not refresh its session');
 
     echo "Session reauthentication contract tests passed\n";
+
+    // Commit a reset on another connection before a verified sign-in can issue a session.
+    $resetToken = Str::randomHex(24);
+    $newPassword = 'reauth-replacement-password';
+    $pdo->prepare(
+        'INSERT INTO password_reset_requests (request_id, user_id, reset_token_hash, expires_at)
+         VALUES (:request_id, :user_id, :hash, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 HOUR))'
+    )->execute([':request_id' => Str::randomId('prr'), ':user_id' => $userId, ':hash' => Str::hashSha256($resetToken)]);
+
+    $resetConnection = Connection::make($config);
+    $reset = new PasswordResetController($resetConnection, new Mailer($config), $config, new AuditLogger($resetConnection), new PasswordCredentialRepository($resetConnection));
+    $pdo->beforeTransaction = static function () use ($reset, $resetToken, $newPassword): void {
+        $body = json_encode(['reset_token' => $resetToken, 'password' => $newPassword], JSON_THROW_ON_ERROR);
+        $response = $reset->confirm(new Request('POST', '/api/v1/auth/password-reset/confirm', $body, [], [], [], [], []));
+        if ($response->status !== 200) throw new RuntimeException('Test password reset did not complete');
+    };
+    $signIn = static function (string $password) use ($application, $email): App\Http\Response {
+        $body = json_encode(['email' => $email, 'password' => $password, 'client_type' => 'native'], JSON_THROW_ON_ERROR);
+        return $application->passwordSignIn(new Request('POST', '/api/v1/auth/sessions/password', $body, [], [], [], [], []));
+    };
+    try {
+        $signIn($password);
+        throw new RuntimeException('Sign-in issued a session with a superseded password');
+    } catch (HttpException $e) {
+        if ($e->status !== 401 || $e->errorCode !== 'UNAUTHENTICATED') throw $e;
+    }
+    $activeSessions = $pdo->prepare('SELECT COUNT(*) FROM user_sessions WHERE user_id = :user_id AND revoked_at IS NULL');
+    $activeSessions->execute([':user_id' => $userId]);
+    if ((int) $activeSessions->fetchColumn() !== 0) throw new RuntimeException('Password reset left a live session');
+    $signedIn = $signIn($newPassword);
+    if ($signedIn->status !== 200 || empty(json_decode($signedIn->body, true)['session']['session_token'])) {
+        throw new RuntimeException('Sign-in with the replacement password did not issue a native session');
+    }
+    echo "Password reset and sign-in ordering tests passed\n";
 } finally {
     if ($userId !== null) {
         $pdo->prepare('DELETE FROM audit_logs WHERE actor_user_id = :user_id')->execute([':user_id' => $userId]);
+        $pdo->prepare('DELETE FROM password_reset_requests WHERE user_id = :user_id')->execute([':user_id' => $userId]);
         $pdo->prepare('DELETE FROM user_sessions WHERE user_id = :user_id')->execute([':user_id' => $userId]);
         $pdo->prepare('DELETE FROM password_credentials WHERE user_id = :user_id')->execute([':user_id' => $userId]);
         $pdo->prepare('DELETE FROM users WHERE id = :user_id')->execute([':user_id' => $userId]);

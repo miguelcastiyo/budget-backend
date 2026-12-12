@@ -58,12 +58,38 @@ final class SessionController
             throw new HttpException(401, 'UNAUTHENTICATED', 'Invalid email or password');
         }
 
-        $credential = $this->passwords->findForUser((int) $user['id']);
-        if (!$credential || !password_verify($password, (string) $credential['password_hash'])) throw new HttpException(401, 'UNAUTHENTICATED', 'Invalid email or password');
+        $userId = (int) $user['id'];
+        $credential = $this->passwords->findForUser($userId);
+        if (!$credential || !password_verify($password, (string) $credential['password_hash'])) {
+            throw new HttpException(401, 'UNAUTHENTICATED', 'Invalid email or password');
+        }
 
-        $this->passwords->markUsed((int) $user['id']);
-        $session = $this->sessions->create((int) $user['id'], $clientType, $request);
-        return $this->sessions->respond((int) $user['id'], $session, $clientType);
+        // Match password reset's account-first lock order. Recheck the exact
+        // hash already verified so password verification runs outside the lock.
+        $this->pdo->beginTransaction();
+        try {
+            $account = $this->pdo->prepare('SELECT (is_active = 1 AND email = :email) FROM users WHERE id = :id FOR UPDATE');
+            $account->execute([':id' => $userId, ':email' => $email]);
+            if ((int) $account->fetchColumn() !== 1) {
+                throw new HttpException(401, 'UNAUTHENTICATED', 'Invalid email or password');
+            }
+
+            $current = $this->passwords->findForUser($userId, forUpdate: true);
+            if (!$current || !hash_equals((string) $current['password_hash'], (string) $credential['password_hash'])) {
+                throw new HttpException(401, 'UNAUTHENTICATED', 'Invalid email or password');
+            }
+
+            $this->passwords->markUsed($userId);
+            $session = $this->sessions->create($userId, $clientType, $request);
+            $this->pdo->commit();
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+
+        return $this->sessions->respond($userId, $session, $clientType);
     }
 
     public function googleSignIn(Request $request): Response

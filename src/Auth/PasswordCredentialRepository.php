@@ -12,9 +12,10 @@ final class PasswordCredentialRepository
     public function __construct(private readonly PDO $pdo) {}
 
     /** @return array<string,mixed>|false */
-    public function findForUser(int $userId): array|false
+    public function findForUser(int $userId, bool $forUpdate = false): array|false
     {
-        $stmt = $this->pdo->prepare('SELECT user_id, password_hash, created_at, last_used_at, password_changed_at FROM password_credentials WHERE user_id = :user_id LIMIT 1');
+        $sql = 'SELECT user_id, password_hash, created_at, last_used_at, password_changed_at FROM password_credentials WHERE user_id = :user_id LIMIT 1';
+        $stmt = $this->pdo->prepare($sql . ($forUpdate ? ' FOR UPDATE' : ''));
         $stmt->execute([':user_id' => $userId]);
         return $stmt->fetch();
     }
