@@ -27,6 +27,13 @@ current device context; a synced platform credential alone cannot retrieve an
 old device's wrapper. This is not a claim that a credential cannot synchronize
 through a platform credential manager.
 
+Each device's credential is registered with its own WebAuthn `user.id`
+(`QuickUnlockService::userHandle`, derived from the account and device
+identifier). Synced credential managers such as iCloud Keychain keep one
+passkey per RP ID and `user.id` and replace it when another is created, so a
+shared account-wide `user.id` let enrolling a Mac overwrite the iPhone's
+credential. Re-enrolling the same device still replaces only its own entry.
+
 If registration does not return a PRF result, the credential remains pending.
 The assertion path can complete activation when the client still has the Vault
 key available to create the wrapper. No final user-facing settings or unlock UI

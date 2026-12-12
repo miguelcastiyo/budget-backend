@@ -60,7 +60,7 @@ final class QuickUnlockService
         if ($displayName === '') {
             $displayName = trim((string) ($auth->user['email'] ?? '')) ?: 'Budget user';
         }
-        $user = PublicKeyCredentialUserEntity::create($displayName, hash('sha256', 'budget-quick-unlock-user:'.$auth->userId(), true), $displayName);
+        $user = PublicKeyCredentialUserEntity::create($displayName, self::userHandle($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId)), $displayName);
         $extension = AuthenticationExtensions::create([PseudoRandomFunctionInputExtensionBuilder::create()->withInputs($input)->build()]);
         $options = PublicKeyCredentialCreationOptions::create($rp, $user, $challenge, [PublicKeyCredentialParameters::createPk(-7), PublicKeyCredentialParameters::createPk(-257)], AuthenticatorSelectionCriteria::create('platform', 'required', 'required'), PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE, [], 60000, $extension);
         return $this->saveOptions($auth, self::PURPOSE_REG, null, $challenge, $options, ['prf_input'=>$this->b64($input)]);
@@ -106,6 +106,19 @@ final class QuickUnlockService
     }
 
     public function revoke(AuthContext $auth, Request $httpRequest, string $id): void { $this->interactive($auth);$this->recentAuth->requireRecentInteractiveSession($auth);if(!$this->repository->revoke($auth->userId(),$id))throw new HttpException(404,'QUICK_UNLOCK_NOT_FOUND','Quick Unlock credential not found');try{$this->audit->record($httpRequest,$auth->userId(),$auth->authType,'quick_unlock.revoked','quick_unlock',$id,['profile_version'=>self::PROFILE]);}catch(Throwable){/* The authorization revocation is already committed. */} }
+
+    /**
+     * WebAuthn user.id for a Quick Unlock credential, one per account and device.
+     * Synced credential managers (iCloud Keychain, Google Password Manager) keep
+     * one passkey per RP ID and user.id and silently replace it when another is
+     * created. A single account-wide user.id meant enrolling a second device
+     * overwrote the first device's credential, leaving its device-scoped
+     * wrapper unusable. Re-enrolling the same device still replaces only its own.
+     */
+    public static function userHandle(int $userId, string $deviceKey): string
+    {
+        return hash('sha256', 'budget-quick-unlock-user:' . $userId . ':' . $deviceKey, true);
+    }
 
     private function interactive(AuthContext $auth): void { if($auth->authType!=='session'||$auth->sessionId===null)throw new HttpException(403,'SESSION_REQUIRED','Interactive session required'); }
     private function vaultRequired(int $userId): void { if($this->vaults->findByUser($userId)===null)throw new HttpException(409,'QUICK_UNLOCK_VAULT_REQUIRED','Initialize the Vault before enrolling Quick Unlock'); }

@@ -36,6 +36,16 @@ if (!str_contains($schema, 'CREATE TABLE vault_quick_unlock_credentials (')) $fa
 $quickUnlockService = $read('src/Privacy/QuickUnlockService.php');
 if (!str_contains($quickUnlockService, "AuthenticatorSelectionCriteria::create('platform', 'required', 'required')")) $fail('Quick Unlock registration must require a platform resident credential');
 if (!str_contains($quickUnlockService, 'activeForDevice($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId))')) $fail('Quick Unlock assertions are not scoped to the authenticated device');
+// Synced credential managers keep one passkey per RP ID + user.id, so each
+// device's Quick Unlock credential needs its own user.id or enrolling a second
+// device replaces the first device's credential.
+$handleA = \App\Privacy\QuickUnlockService::userHandle(7, 'dev_mac');
+$handleB = \App\Privacy\QuickUnlockService::userHandle(7, 'dev_iphone');
+if ($handleA === $handleB) $fail('Quick Unlock user.id is shared across devices; enrolling one device would replace another in a synced keychain');
+if ($handleA !== \App\Privacy\QuickUnlockService::userHandle(7, 'dev_mac')) $fail('Quick Unlock user.id is not stable for one device');
+if ($handleA === \App\Privacy\QuickUnlockService::userHandle(8, 'dev_mac')) $fail('Quick Unlock user.id is shared across accounts');
+if (strlen($handleA) !== 32) $fail('Quick Unlock user.id must be 32 bytes');
+if (!str_contains($quickUnlockService, 'self::userHandle($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId))')) $fail('Quick Unlock registration does not use the per-device user.id');
 if (!str_contains($quickUnlockService, 'getPublicKeyCredentialDescriptor()')) $fail('Quick Unlock assertion descriptors do not preserve stored transports');
 if (!str_contains($quickUnlockService, 'findActiveByCredential($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId)')) $fail('Quick Unlock assertion completion is not scoped to the authenticated device');
 if (!str_contains($quickUnlockService, "'status' => \$active > 0 ? 'enrolled' : 'not_enrolled'")) $fail('Quick Unlock status does not distinguish current-device enrollment');
