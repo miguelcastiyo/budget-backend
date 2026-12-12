@@ -17,16 +17,22 @@ use PDO;
  */
 final class UnlockGraceRepository
 {
+    private const VALIDITY_SQL = '
+        s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP()
+        AND g.last_active_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL :idle SECOND)
+        AND g.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL :max_age SECOND)';
+
     public function __construct(private readonly PDO $pdo)
     {
     }
 
     /** One grace key per session: a new unlock replaces the previous one. */
-    public function replaceForSession(int $userId, string $sessionId, string $deviceId, string $graceId, string $graceKey): void
+    public function replaceForSession(int $userId, string $sessionId, string $deviceId, string $graceId, string $graceKey): bool
     {
-        $ownTransaction = !$this->pdo->inTransaction();
-        if ($ownTransaction) $this->pdo->beginTransaction();
-        try {
+        return $this->transaction(function () use ($userId, $sessionId, $deviceId, $graceId, $graceKey): bool {
+            if (!$this->lockLiveSession($userId, $sessionId)) {
+                return false;
+            }
             $this->deleteForSession($userId, $sessionId);
             $insert = $this->pdo->prepare(
                 'INSERT INTO vault_unlock_grace_keys (grace_id, user_id, session_id, device_id, grace_key, created_at, last_active_at)
@@ -38,11 +44,8 @@ final class UnlockGraceRepository
             $insert->bindValue(':device_id', $deviceId);
             $insert->bindValue(':grace_key', $graceKey, PDO::PARAM_LOB);
             $insert->execute();
-            if ($ownTransaction) $this->pdo->commit();
-        } catch (\Throwable $e) {
-            if ($ownTransaction && $this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
+            return true;
+        });
     }
 
     /**
@@ -51,41 +54,72 @@ final class UnlockGraceRepository
      *
      * @return array{grace_id:string,grace_key:string,expires_at:string}|null
      */
-    public function findValid(int $userId, string $sessionId, string $graceId, int $idleSeconds, int $maxAgeSeconds): ?array
+    public function findValid(int $userId, string $sessionId, string $graceId, int $idleSeconds, int $maxAgeSeconds, bool $forUpdate = false): ?array
     {
         $stmt = $this->pdo->prepare(
             'SELECT g.grace_id, g.grace_key,
                     LEAST(DATE_ADD(g.last_active_at, INTERVAL :idle_a SECOND), DATE_ADD(g.created_at, INTERVAL :max_a SECOND), s.expires_at) AS expires_at
              FROM vault_unlock_grace_keys g
              JOIN user_sessions s ON s.session_id = g.session_id AND s.user_id = g.user_id
-             WHERE g.grace_id = :grace_id AND g.user_id = :user_id AND g.session_id = :session_id
-               AND s.revoked_at IS NULL AND s.expires_at > UTC_TIMESTAMP()
-               AND g.last_active_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL :idle_b SECOND)
-               AND g.created_at > DATE_SUB(UTC_TIMESTAMP(), INTERVAL :max_b SECOND)
-             LIMIT 1'
+             WHERE g.grace_id = :grace_id AND g.user_id = :user_id AND g.session_id = :session_id AND '
+             . self::VALIDITY_SQL . ' LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : '')
         );
         $stmt->bindValue(':grace_id', $graceId);
         $stmt->bindValue(':user_id', $userId, PDO::PARAM_INT);
         $stmt->bindValue(':session_id', $sessionId);
-        foreach ([':idle_a', ':idle_b'] as $name) $stmt->bindValue($name, $idleSeconds, PDO::PARAM_INT);
-        foreach ([':max_a', ':max_b'] as $name) $stmt->bindValue($name, $maxAgeSeconds, PDO::PARAM_INT);
+        $stmt->bindValue(':idle_a', $idleSeconds, PDO::PARAM_INT);
+        $stmt->bindValue(':max_a', $maxAgeSeconds, PDO::PARAM_INT);
+        $stmt->bindValue(':idle', $idleSeconds, PDO::PARAM_INT);
+        $stmt->bindValue(':max_age', $maxAgeSeconds, PDO::PARAM_INT);
         $stmt->execute();
         $row = $stmt->fetch();
         if (!is_array($row)) return null;
         return ['grace_id' => (string) $row['grace_id'], 'grace_key' => (string) $row['grace_key'], 'expires_at' => (string) $row['expires_at']];
     }
 
-    public function touch(string $graceId): void
+    /** @return array{grace_id:string,grace_key:string,expires_at:string}|null */
+    public function refresh(int $userId, string $sessionId, string $graceId, int $idleSeconds, int $maxAgeSeconds): ?array
     {
-        $stmt = $this->pdo->prepare('UPDATE vault_unlock_grace_keys SET last_active_at = UTC_TIMESTAMP() WHERE grace_id = :grace_id');
-        $stmt->execute([':grace_id' => $graceId]);
+        return $this->transaction(function () use ($userId, $sessionId, $graceId, $idleSeconds, $maxAgeSeconds): ?array {
+            if (!$this->lockLiveSession($userId, $sessionId)) {
+                $this->deleteById($userId, $sessionId, $graceId);
+                return null;
+            }
+
+            $lock = $this->pdo->prepare(
+                'SELECT id FROM vault_unlock_grace_keys
+                 WHERE grace_id = :grace_id AND user_id = :user_id AND session_id = :session_id FOR UPDATE'
+            );
+            $lock->execute([':grace_id' => $graceId, ':user_id' => $userId, ':session_id' => $sessionId]);
+            $id = $lock->fetchColumn();
+            if ($id === false) {
+                return null;
+            }
+
+            // Evaluate expiry after both locks are held. A grace can expire while waiting for either lock.
+            $touch = $this->pdo->prepare(
+                'UPDATE vault_unlock_grace_keys g
+                 JOIN user_sessions s ON s.session_id = g.session_id AND s.user_id = g.user_id
+                 SET g.last_active_at = UTC_TIMESTAMP() WHERE g.id = :id AND ' . self::VALIDITY_SQL
+            );
+            $touch->bindValue(':id', (int) $id, PDO::PARAM_INT);
+            $touch->bindValue(':idle', $idleSeconds, PDO::PARAM_INT);
+            $touch->bindValue(':max_age', $maxAgeSeconds, PDO::PARAM_INT);
+            $touch->execute();
+
+            // A same-second refresh may report zero changed rows. Only the current read can authorize returning the key.
+            $grace = $this->findValid($userId, $sessionId, $graceId, $idleSeconds, $maxAgeSeconds, forUpdate: true);
+            if ($grace === null) {
+                $this->deleteById($userId, $sessionId, $graceId);
+            }
+            return $grace;
+        });
     }
 
-    public function deleteById(int $userId, string $sessionId, string $graceId): int
+    private function deleteById(int $userId, string $sessionId, string $graceId): void
     {
         $stmt = $this->pdo->prepare('DELETE FROM vault_unlock_grace_keys WHERE user_id = :user_id AND session_id = :session_id AND grace_id = :grace_id');
         $stmt->execute([':user_id' => $userId, ':session_id' => $sessionId, ':grace_id' => $graceId]);
-        return $stmt->rowCount();
     }
 
     public function deleteForSession(int $userId, string $sessionId): int
@@ -113,10 +147,10 @@ final class UnlockGraceRepository
     public function purgeExpiredForUser(int $userId, int $idleSeconds, int $maxAgeSeconds): int
     {
         $stmt = $this->pdo->prepare(
-            'DELETE g FROM vault_unlock_grace_keys g
-             LEFT JOIN user_sessions s ON s.session_id = g.session_id
-             WHERE g.user_id = :user_id
-               AND (s.session_id IS NULL OR s.revoked_at IS NOT NULL OR s.expires_at <= UTC_TIMESTAMP()
+            'DELETE g FROM user_sessions s
+             STRAIGHT_JOIN vault_unlock_grace_keys g ON g.session_id = s.session_id AND g.user_id = s.user_id
+             WHERE s.user_id = :user_id
+               AND (s.revoked_at IS NOT NULL OR s.expires_at <= UTC_TIMESTAMP()
                     OR g.last_active_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL :idle SECOND)
                     OR g.created_at <= DATE_SUB(UTC_TIMESTAMP(), INTERVAL :max SECOND))'
         );
@@ -125,5 +159,30 @@ final class UnlockGraceRepository
         $stmt->bindValue(':max', $maxAgeSeconds, PDO::PARAM_INT);
         $stmt->execute();
         return $stmt->rowCount();
+    }
+
+    /** Match the session-before-grace lock order used by device removal. */
+    private function lockLiveSession(int $userId, string $sessionId): bool
+    {
+        $stmt = $this->pdo->prepare(
+            'SELECT id FROM user_sessions WHERE session_id = :session_id AND user_id = :user_id
+             AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP() FOR UPDATE'
+        );
+        $stmt->execute([':session_id' => $sessionId, ':user_id' => $userId]);
+        return $stmt->fetchColumn() !== false;
+    }
+
+    private function transaction(callable $operation): mixed
+    {
+        $ownTransaction = !$this->pdo->inTransaction();
+        if ($ownTransaction) $this->pdo->beginTransaction();
+        try {
+            $result = $operation();
+            if ($ownTransaction) $this->pdo->commit();
+            return $result;
+        } catch (\Throwable $e) {
+            if ($ownTransaction && $this->pdo->inTransaction()) $this->pdo->rollBack();
+            throw $e;
+        }
     }
 }

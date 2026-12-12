@@ -44,7 +44,9 @@ final class UnlockGraceService
         $this->repository->purgeExpiredForUser($userId, $this->idleSeconds(), $this->maxAgeSeconds());
         $graceId = Str::randomId('grace');
         $graceKey = random_bytes(32);
-        $this->repository->replaceForSession($userId, $sessionId, (string) ($auth->deviceId ?: $sessionId), $graceId, $graceKey);
+        if (!$this->repository->replaceForSession($userId, $sessionId, (string) ($auth->deviceId ?: $sessionId), $graceId, $graceKey)) {
+            throw new HttpException(404, self::UNAVAILABLE, 'Unlock grace is not available');
+        }
         $grace = $this->repository->findValid($userId, $sessionId, $graceId, $this->idleSeconds(), $this->maxAgeSeconds());
         if ($grace === null) throw new HttpException(404, self::UNAVAILABLE, 'Unlock grace is not available');
         $this->recordAudit($request, $auth, 'vault.unlock_grace.created', $grace);
@@ -55,9 +57,7 @@ final class UnlockGraceService
     public function redeem(AuthContext $auth, Request $request, string $graceId): array
     {
         [$userId, $sessionId] = $this->guard($auth);
-        $grace = $this->validOrForget($userId, $sessionId, $graceId);
-        $this->repository->touch($graceId);
-        $grace = $this->repository->findValid($userId, $sessionId, $graceId, $this->idleSeconds(), $this->maxAgeSeconds()) ?? $grace;
+        $grace = $this->refresh($userId, $sessionId, $graceId);
         $this->recordAudit($request, $auth, 'vault.unlock_grace.redeemed', $grace);
         return $this->response($grace);
     }
@@ -66,8 +66,7 @@ final class UnlockGraceService
     public function activity(AuthContext $auth, string $graceId): void
     {
         [$userId, $sessionId] = $this->guard($auth);
-        $this->validOrForget($userId, $sessionId, $graceId);
-        $this->repository->touch($graceId);
+        $this->refresh($userId, $sessionId, $graceId);
     }
 
     /** "Lock now": forget this session's grace. Idempotent. */
@@ -101,16 +100,12 @@ final class UnlockGraceService
     }
 
     /** @return array{grace_id:string,grace_key:string,expires_at:string} */
-    private function validOrForget(int $userId, string $sessionId, string $graceId): array
+    private function refresh(int $userId, string $sessionId, string $graceId): array
     {
-        $wellFormed = preg_match('/^grace_[a-f0-9]{20}$/', $graceId) === 1;
-        $grace = $wellFormed
-            ? $this->repository->findValid($userId, $sessionId, $graceId, $this->idleSeconds(), $this->maxAgeSeconds())
+        $grace = preg_match('/^grace_[a-f0-9]{20}$/', $graceId) === 1
+            ? $this->repository->refresh($userId, $sessionId, $graceId, $this->idleSeconds(), $this->maxAgeSeconds())
             : null;
         if ($grace === null) {
-            // One answer for unknown, foreign, idle, too old, or revoked: nothing leaks about why.
-            // This session's grace that is no longer redeemable is forgotten.
-            if ($wellFormed) $this->repository->deleteById($userId, $sessionId, $graceId);
             throw new HttpException(404, self::UNAVAILABLE, 'Unlock grace is not available');
         }
         return $grace;

@@ -93,6 +93,23 @@ function age(PDO $pdo, string $graceId, string $column, string $interval): void
     $pdo->prepare("UPDATE vault_unlock_grace_keys SET {$column} = DATE_SUB(UTC_TIMESTAMP(), INTERVAL {$interval}) WHERE grace_id = :grace_id")->execute([':grace_id' => $graceId]);
 }
 
+/** Age the test grace after activity is written, before the final validity read. */
+final class GraceExpiryDuringRefresh extends PDOStatement
+{
+    protected function __construct(private readonly PDO $connection, private readonly string $graceId)
+    {
+    }
+
+    public function execute(?array $params = null): bool
+    {
+        $executed = parent::execute($params);
+        if (str_starts_with($this->queryString, 'UPDATE vault_unlock_grace_keys') && str_contains($this->queryString, 'last_active_at = UTC_TIMESTAMP()')) {
+            age($this->connection, $this->graceId, 'created_at', '13 HOUR');
+        }
+        return $executed;
+    }
+}
+
 $request = new Request('POST', '/api/v1/me/vault/unlock-grace', '', [], [], [], [], ['User-Agent' => 'unlock-grace-test']);
 
 try {
@@ -129,6 +146,15 @@ try {
     $old = $service->create($phone, $request);
     age($pdo, $old['grace_id'], 'created_at', '13 HOUR');
     unavailable(fn() => $service->activity($phone, $old['grace_id']), 'grace past maximum age');
+
+    $boundary = $service->create($phone, $request);
+    $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [GraceExpiryDuringRefresh::class, [$pdo, $boundary['grace_id']]]);
+    try {
+        unavailable(fn() => $service->redeem($phone, $request, $boundary['grace_id']), 'grace expires during refresh');
+        check(graceRows($pdo, $userId) === 0, 'grace that expired during refresh was not deleted');
+    } finally {
+        $pdo->setAttribute(PDO::ATTR_STATEMENT_CLASS, [PDOStatement::class]);
+    }
 
     // 5. A new unlock replaces this session's previous grace.
     $first = $service->create($phone, $request);
