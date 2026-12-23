@@ -1803,11 +1803,18 @@ components:
       type: string
       enum: [light, dark, system]
 
+    AccentPreference:
+      type: string
+      enum: [sage, ocean, teal, plum, ink]
+      default: sage
+
     AppearancePreferences:
       type: object
       properties:
         theme:
           $ref: '#/components/schemas/ThemePreference'
+        accent:
+          $ref: '#/components/schemas/AccentPreference'
       required: [theme]
 
     UserPreferences:
@@ -2218,6 +2225,8 @@ components:
           properties:
             theme:
               $ref: '#/components/schemas/ThemePreference'
+            accent:
+              $ref: '#/components/schemas/AccentPreference'
         onboarding:
           type: object
           properties:

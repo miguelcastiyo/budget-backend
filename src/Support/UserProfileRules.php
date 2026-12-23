@@ -11,14 +11,16 @@ namespace App\Support;
 final class UserProfileRules
 {
     private const THEMES = ['light', 'dark', 'system'];
+    private const ACCENTS = ['sage', 'ocean', 'teal', 'plum', 'ink'];
     private const AVATAR_URL_MAX_LENGTH = 512;
 
-    /** @return array{appearance: array{theme: string}, onboarding: array{dismissed: bool}} */
+    /** @return array{appearance: array{theme: string, accent: string}, onboarding: array{dismissed: bool}} */
     public static function defaultPreferences(): array
     {
         return [
             'appearance' => [
                 'theme' => 'system',
+                'accent' => 'sage',
             ],
             'onboarding' => [
                 'dismissed' => false,
@@ -30,7 +32,7 @@ final class UserProfileRules
      * Accepts the stored value (JSON string, decoded array or null) and always
      * returns a complete, valid preferences array.
      *
-     * @return array{appearance: array{theme: string}, onboarding: array{dismissed: bool}}
+     * @return array{appearance: array{theme: string, accent: string}, onboarding: array{dismissed: bool}}
      */
     public static function normalizePreferences(mixed $raw): array
     {
@@ -50,7 +52,7 @@ final class UserProfileRules
 
     /**
      * @param array<string,mixed> $preferences
-     * @return array{appearance: array{theme: string}, onboarding: array{dismissed: bool}}
+     * @return array{appearance: array{theme: string, accent: string}, onboarding: array{dismissed: bool}}
      */
     public static function validatedPreferences(array $preferences): array
     {
@@ -61,6 +63,10 @@ final class UserProfileRules
         if (!in_array($theme, self::THEMES, true)) {
             $theme = $defaults['appearance']['theme'];
         }
+        $accent = $appearance['accent'] ?? null;
+        if (!self::isValidAccent($accent)) {
+            $accent = $defaults['appearance']['accent'];
+        }
 
         $onboarding = is_array($preferences['onboarding'] ?? null) ? $preferences['onboarding'] : [];
         $dismissed = is_bool($onboarding['dismissed'] ?? null)
@@ -70,11 +76,17 @@ final class UserProfileRules
         return [
             'appearance' => [
                 'theme' => $theme,
+                'accent' => $accent,
             ],
             'onboarding' => [
                 'dismissed' => $dismissed,
             ],
         ];
+    }
+
+    public static function isValidAccent(mixed $accent): bool
+    {
+        return in_array($accent, self::ACCENTS, true);
     }
 
     /** Returns a trimmed http(s) URL of at most 512 characters, or null. */

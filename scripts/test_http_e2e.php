@@ -159,6 +159,32 @@ try {
     expectStatus(request('POST', '/me/vault', [], $cookie, 'invalid'), 403, 'invalid CSRF');
     echo "HTTP authentication and CSRF passed\n";
 
+    check(($login[1]['user']['user_preferences']['appearance']['accent'] ?? null) === 'sage', 'login did not return the default accent');
+    $theme = request('PATCH', '/me/preferences', ['appearance' => ['theme' => 'dark']], $cookie, $csrf);
+    expectStatus($theme, 200, 'set initial theme');
+
+    $accent = request('PATCH', '/me/preferences', ['appearance' => ['accent' => 'ocean']], $cookie, $csrf);
+    expectStatus($accent, 200, 'save accent');
+    check(($accent[1]['appearance']['accent'] ?? null) === 'ocean', 'preference patch did not return the new accent');
+    check(($accent[1]['appearance']['theme'] ?? null) === 'dark', 'accent-only patch changed the stored theme');
+
+    $invalidAccent = request('PATCH', '/me/preferences', ['appearance' => ['accent' => 'neon']], $cookie, $csrf);
+    expectStatus($invalidAccent, 422, 'reject invalid accent');
+    check(($invalidAccent[1]['error']['code'] ?? null) === 'VALIDATION_ERROR', 'invalid accent did not return VALIDATION_ERROR');
+    check(($invalidAccent[1]['error']['details'][0] ?? null) === [
+        'field' => 'appearance.accent',
+        'message' => 'must be one of sage, ocean, teal, plum, ink',
+    ], 'invalid accent did not return the expected field error');
+
+    $theme = request('PATCH', '/me/preferences', ['appearance' => ['theme' => 'light']], $cookie, $csrf);
+    expectStatus($theme, 200, 'update theme');
+    check(($theme[1]['appearance']['accent'] ?? null) === 'ocean', 'theme-only patch changed the stored accent');
+
+    $profile = request('GET', '/me', null, $cookie);
+    expectStatus($profile, 200, 'read profile preferences');
+    check(($profile[1]['user_preferences']['appearance']['accent'] ?? null) === 'ocean', 'profile did not return the saved accent');
+    echo "HTTP profile preferences passed\n";
+
     // 2. Vault setup, persistence, idempotent retry and conflicting retry.
     $vaultPayload = ['crypto_profile_version' => 1, 'passphrase_wrap' => ['kdf' => 'PBKDF2', 'kdf_hash' => 'SHA-256', 'iterations' => App\Privacy\VaultCryptoProfile::KDF_ITERATIONS, 'salt' => b64url(str_repeat('s', 32)), 'wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('p', 40))], 'recovery_wrap' => ['wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('r', 40))]];
     expectStatus(request('GET', '/me/vault', null, $cookie), 404, 'uninitialized vault');

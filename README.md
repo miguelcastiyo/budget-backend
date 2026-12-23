@@ -282,8 +282,8 @@ Multi-method mutation remains intentionally disabled until the next phase.
 - Backend server errors use structured JSON logs and can send optional webhook alerts when `ERROR_ALERT_WEBHOOK_URL` is configured.
 - In local development with `MAIL_TRANSPORT=log`, check `storage/mail.log` for invite tokens and verification codes.
 - Google sign-in/accept stores Google `picture` claim into `users.avatar_url` when available, and returns `avatar_url` on auth + `/me` responses.
-- Auth and profile responses now include `user_preferences`; the current supported account-level preference is `appearance.theme` with `light`, `dark`, or `system`.
-- `PATCH /me/preferences` is the dedicated account-preferences endpoint. The frontend dark mode toggle persists through this API instead of browser-only storage.
+- Auth and profile responses include `user_preferences` with `appearance.theme` (`light`, `dark`, or `system`) and `appearance.accent` (`sage`, `ocean`, `teal`, `plum`, or `ink`, defaulting to `sage`).
+- The frontend saves theme and accent changes to the account through `PATCH /me/preferences`.
 - API/model changes must update `openapi.yaml` in the same change set; `api_v1.md` is secondary human-readable backend context.
 - Contract/spec docs live in `openapi.yaml` (source of truth) and `api_v1.md`.
 - Production deployment and rollback steps live in [Backend operations](docs/operations.md).

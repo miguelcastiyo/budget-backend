@@ -264,7 +264,8 @@ Response `201`:
     "onboarding_complete": true,
     "user_preferences": {
       "appearance": {
-        "theme": "system"
+        "theme": "system",
+        "accent": "sage"
       },
       "onboarding": {
         "dismissed": false
@@ -406,7 +407,8 @@ Response:
   "onboarding_complete": true,
   "user_preferences": {
     "appearance": {
-      "theme": "system"
+      "theme": "system",
+      "accent": "sage"
     },
     "onboarding": {
       "dismissed": false
@@ -452,7 +454,8 @@ Response:
 ```json
 {
   "appearance": {
-    "theme": "dark"
+    "theme": "dark",
+    "accent": "ocean"
   },
   "onboarding": {
     "dismissed": false
@@ -465,6 +468,7 @@ Notes:
 - Unknown or invalid preference keys are rejected by the backend.
 - Currently supported:
   - `appearance.theme`: `light | dark | system`
+  - `appearance.accent`: `sage | ocean | teal | plum | ink` (default: `sage`)
   - `onboarding.dismissed`: `true | false`
 
 ### 4.4 Update User Preferences
@@ -474,10 +478,7 @@ Request:
 ```json
 {
   "appearance": {
-    "theme": "dark"
-  },
-  "onboarding": {
-    "dismissed": true
+    "accent": "ocean"
   }
 }
 ```
@@ -486,10 +487,11 @@ Response `200`:
 ```json
 {
   "appearance": {
-    "theme": "dark"
+    "theme": "dark",
+    "accent": "ocean"
   },
   "onboarding": {
-    "dismissed": true
+    "dismissed": false
   }
 }
 ```
@@ -654,7 +656,8 @@ Response `200`:
   "onboarding_complete": true,
   "user_preferences": {
     "appearance": {
-      "theme": "system"
+      "theme": "system",
+      "accent": "sage"
     },
     "onboarding": {
       "dismissed": false

@@ -93,11 +93,16 @@ try {
 }
 
 // Profile rules shared by the auth and profile endpoints.
-$defaults = ['appearance' => ['theme' => 'system'], 'onboarding' => ['dismissed' => false]];
+$defaults = ['appearance' => ['theme' => 'system', 'accent' => 'sage'], 'onboarding' => ['dismissed' => false]];
 $assert(UserProfileRules::defaultPreferences() === $defaults, 'default preferences keep their shape');
 $assert(UserProfileRules::normalizePreferences(null) === $defaults, 'missing preferences fall back to defaults');
 $assert(UserProfileRules::normalizePreferences('not json') === $defaults, 'unparseable preferences fall back to defaults');
-$assert(UserProfileRules::normalizePreferences('{"appearance":{"theme":"dark"},"onboarding":{"dismissed":true}}') === ['appearance' => ['theme' => 'dark'], 'onboarding' => ['dismissed' => true]], 'stored JSON preferences are decoded');
+$assert(UserProfileRules::normalizePreferences('{"appearance":{"theme":"dark","accent":"ocean"},"onboarding":{"dismissed":true}}') === ['appearance' => ['theme' => 'dark', 'accent' => 'ocean'], 'onboarding' => ['dismissed' => true]], 'stored JSON preferences are decoded');
+$assert(UserProfileRules::normalizePreferences('{"appearance":{"theme":"dark"},"onboarding":{"dismissed":true}}') === ['appearance' => ['theme' => 'dark', 'accent' => 'sage'], 'onboarding' => ['dismissed' => true]], 'stored preferences without accent use the default accent');
+$assert(UserProfileRules::validatedPreferences(['appearance' => ['accent' => 'teal']])['appearance']['accent'] === 'teal', 'valid accent is kept');
+foreach (['neon', 123] as $invalidAccent) {
+    $assert(UserProfileRules::validatedPreferences(['appearance' => ['accent' => $invalidAccent]]) === $defaults, 'invalid accent falls back to sage');
+}
 $assert(UserProfileRules::validatedPreferences(['appearance' => ['theme' => 'neon'], 'onboarding' => ['dismissed' => 'yes'], 'extra' => 1]) === $defaults, 'invalid preference values and unknown keys are dropped');
 $assert(UserProfileRules::normalizeAvatarUrl(' https://example.com/a.png ') === 'https://example.com/a.png', 'https avatar URL is accepted and trimmed');
 $assert(UserProfileRules::normalizeAvatarUrl('javascript:alert(1)') === null, 'non-http avatar URL is rejected');

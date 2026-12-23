@@ -512,6 +512,15 @@ final class ProfileController
                 }
                 $nextAppearance['theme'] = $theme;
             }
+            if (array_key_exists('accent', $patch['appearance'])) {
+                $accent = $patch['appearance']['accent'];
+                if (!UserProfileRules::isValidAccent($accent)) {
+                    throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
+                        ['field' => 'appearance.accent', 'message' => 'must be one of sage, ocean, teal, plum, ink'],
+                    ]);
+                }
+                $nextAppearance['accent'] = $accent;
+            }
             $next['appearance'] = $nextAppearance;
         }
 
