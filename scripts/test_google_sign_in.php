@@ -20,6 +20,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 require __DIR__ . '/../src/bootstrap.php';
 
 use App\Auth\AuthIdentityRepository;
+use App\Auth\AuthMethodService;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\InvitationAcceptance;
@@ -32,6 +33,7 @@ use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Mail\Mailer;
+use App\Monitoring\StructuredLogger;
 use App\Security\AuditLogger;
 use App\Support\Str;
 
@@ -209,6 +211,19 @@ try {
     $duplicateInvite = invite($pdo, $inviter, $email);
     fails(fn() => $acceptGoogle($duplicateInvite, googleToken($signingKey, "sub-duplicate-{$suffix}", $email)), 409, 'CONFLICT', 'dedicated invite for an existing account');
     check(inviteStatus($pdo, $duplicateInvite) === 'pending' && sessionCount($pdo, $dedicatedUser) === 1, 'duplicate dedicated invite changed the existing account');
+
+    // One Google account stays linked to its original account even if its provider email changes.
+    $changedEmail = "google-changed-{$suffix}@example.test";
+    $changedInvite = invite($pdo, $inviter, $changedEmail);
+    fails(fn() => $acceptGoogle($changedInvite, googleToken($signingKey, $subject, $changedEmail)), 409, 'CONFLICT', 'dedicated invite with a linked Google account');
+    $account = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+    $account->execute([$changedEmail]);
+    check($account->fetchColumn() === false && inviteStatus($pdo, $changedInvite) === 'pending', 'Google identity conflict left a partial account or accepted invite');
+
+    $methods = new AuthMethodService($pdo, $identities, $passwords, new StructuredLogger($config));
+    fails(fn() => $methods->connectGoogle($passwordUser, $subject, $changedEmail, true), 409, 'CONFLICT', 'connecting a Google account linked elsewhere');
+    check($identities->findForUserAndProvider($passwordUser, 'google') === false, 'Google identity conflict attached to another account');
+    check((int) $identities->findByProviderSubject('google', $subject)['user_id'] === $dedicatedUser, 'Google identity conflict changed the original link');
 
     // An invitation's final transition must reject an expired or revoked row.
     foreach ([

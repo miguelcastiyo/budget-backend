@@ -23,9 +23,10 @@ final class AuthMethodService
     {
         $methods = [];
         $password = $this->passwords->findForUser($userId);
-        $methodCount = $this->countForUser($userId);
+        $identities = $this->identities->listForUser($userId);
+        $methodCount = count($identities) + ($password ? 1 : 0);
         if ($password) $methods[] = new AuthMethod('password', null, $this->timestamp($password['created_at'] ?? null), $this->timestamp($password['last_used_at'] ?? null), $methodCount > 1);
-        foreach ($this->identities->listForUser($userId) as $identity) {
+        foreach ($identities as $identity) {
             $methods[] = new AuthMethod((string) $identity['provider'], $identity['provider_email'] !== null ? (string) $identity['provider_email'] : null, $this->timestamp($identity['created_at'] ?? null), $this->timestamp($identity['last_used_at'] ?? null), $methodCount > 1);
         }
         usort($methods, static fn(AuthMethod $a, AuthMethod $b): int => $a->type <=> $b->type);
@@ -50,8 +51,6 @@ final class AuthMethodService
                 if ((string) $current['provider_subject'] === $subject) return;
                 throw new HttpException(409, 'GOOGLE_METHOD_ALREADY_CONNECTED', 'A different Google account is already connected.');
             }
-            $existing = $this->identities->findByProviderSubject('google', $subject);
-            if ($existing && (int) $existing['user_id'] !== $userId) throw new HttpException(409, 'CONFLICT', 'This Google account is already connected to another Budget account.');
             $this->identities->createGoogle($userId, $subject, $email, $emailVerified);
         });
     }

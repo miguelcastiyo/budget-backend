@@ -57,7 +57,7 @@ final class VaultService
                     }
                     if ($state === FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
                         $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
-                        $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
+                        $this->states->transition($userId, FinancialPrivacyState::ENCRYPTED);
                     }
                     return ['vault' => $existing, 'idempotent' => true];
                 }
@@ -66,7 +66,7 @@ final class VaultService
                 }
                 $vault = $this->vaults->create($userId, Str::randomId('vault'), $data);
                 $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
-                $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
+                $this->states->transition($userId, FinancialPrivacyState::ENCRYPTED);
                 return ['vault' => $vault, 'idempotent' => false];
             });
         } catch (PDOException $e) {

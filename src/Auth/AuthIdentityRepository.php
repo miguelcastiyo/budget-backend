@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Auth;
 
+use App\Http\HttpException;
 use PDO;
+use PDOException;
 
 /** New-table authority for external identities. */
 final class AuthIdentityRepository
@@ -38,7 +40,14 @@ final class AuthIdentityRepository
     public function createGoogle(int $userId, string $subject, string $email, bool $emailVerified): void
     {
         $stmt = $this->pdo->prepare("INSERT INTO auth_identities (user_id, provider, provider_subject, provider_email, provider_email_verified) VALUES (:user_id, 'google', :subject, :email, :email_verified)");
-        $stmt->execute([':user_id' => $userId, ':subject' => $subject, ':email' => $email, ':email_verified' => $emailVerified ? 1 : 0]);
+        try {
+            $stmt->execute([':user_id' => $userId, ':subject' => $subject, ':email' => $email, ':email_verified' => $emailVerified ? 1 : 0]);
+        } catch (PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0) === 1062) {
+                throw new HttpException(409, 'CONFLICT', 'This Google account is already connected to another Budget account.');
+            }
+            throw $error;
+        }
     }
 
     public function markGoogleUsed(int $userId, string $email, bool $emailVerified): void

@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace App\Privacy;
 
+use App\Auth\SessionTransaction;
 use App\Http\HttpException;
 use PDO;
-use Throwable;
 
 final class FinancialPrivacyStateService
 {
@@ -41,34 +41,7 @@ final class FinancialPrivacyStateService
 
     public function transition(int $userId, FinancialPrivacyState $to): FinancialPrivacyState
     {
-        $from = $this->get($userId);
-        if (!in_array($to->value, self::TRANSITIONS[$from->value], true)) {
-            throw new HttpException(409, 'PRIVACY_STATE_CONFLICT', 'Financial privacy state transition is not allowed');
-        }
-
-        $stmt = $this->pdo->prepare(
-            'UPDATE users SET financial_privacy_state = :to_state WHERE id = :user_id AND financial_privacy_state = :from_state'
-        );
-        $stmt->execute([
-            ':to_state' => $to->value,
-            ':user_id' => $userId,
-            ':from_state' => $from->value,
-        ]);
-        if ($stmt->rowCount() !== 1) {
-            throw new HttpException(409, 'PRIVACY_STATE_CONFLICT', 'Financial privacy state changed concurrently');
-        }
-
-        return $to;
-    }
-
-    public function transitionInTransaction(int $userId, FinancialPrivacyState $to): FinancialPrivacyState
-    {
-        $ownsTransaction = !$this->pdo->inTransaction();
-        if ($ownsTransaction) {
-            $this->pdo->beginTransaction();
-        }
-
-        try {
+        return (new SessionTransaction($this->pdo))->run(function () use ($userId, $to): FinancialPrivacyState {
             $stmt = $this->pdo->prepare('SELECT financial_privacy_state FROM users WHERE id = :user_id FOR UPDATE');
             $stmt->execute([':user_id' => $userId]);
             $value = $stmt->fetchColumn();
@@ -81,16 +54,7 @@ final class FinancialPrivacyStateService
             }
             $update = $this->pdo->prepare('UPDATE users SET financial_privacy_state = :to_state WHERE id = :user_id');
             $update->execute([':to_state' => $to->value, ':user_id' => $userId]);
-            if ($ownsTransaction) {
-                $this->pdo->commit();
-            }
-
             return $to;
-        } catch (Throwable $e) {
-            if ($ownsTransaction && $this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 }

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Privacy;
 
+use App\Auth\SessionTransaction;
 use PDO;
 
 /**
@@ -29,7 +30,7 @@ final class UnlockGraceRepository
     /** One grace key per session: a new unlock replaces the previous one. */
     public function replaceForSession(int $userId, string $sessionId, string $deviceId, string $graceId, string $graceKey): bool
     {
-        return $this->transaction(function () use ($userId, $sessionId, $deviceId, $graceId, $graceKey): bool {
+        return (new SessionTransaction($this->pdo))->run(function () use ($userId, $sessionId, $deviceId, $graceId, $graceKey): bool {
             if (!$this->lockLiveSession($userId, $sessionId)) {
                 return false;
             }
@@ -80,7 +81,7 @@ final class UnlockGraceRepository
     /** @return array{grace_id:string,grace_key:string,expires_at:string}|null */
     public function refresh(int $userId, string $sessionId, string $graceId, int $idleSeconds, int $maxAgeSeconds): ?array
     {
-        return $this->transaction(function () use ($userId, $sessionId, $graceId, $idleSeconds, $maxAgeSeconds): ?array {
+        return (new SessionTransaction($this->pdo))->run(function () use ($userId, $sessionId, $graceId, $idleSeconds, $maxAgeSeconds): ?array {
             if (!$this->lockLiveSession($userId, $sessionId)) {
                 $this->deleteById($userId, $sessionId, $graceId);
                 return null;
@@ -170,19 +171,5 @@ final class UnlockGraceRepository
         );
         $stmt->execute([':session_id' => $sessionId, ':user_id' => $userId]);
         return $stmt->fetchColumn() !== false;
-    }
-
-    private function transaction(callable $operation): mixed
-    {
-        $ownTransaction = !$this->pdo->inTransaction();
-        if ($ownTransaction) $this->pdo->beginTransaction();
-        try {
-            $result = $operation();
-            if ($ownTransaction) $this->pdo->commit();
-            return $result;
-        } catch (\Throwable $e) {
-            if ($ownTransaction && $this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
     }
 }

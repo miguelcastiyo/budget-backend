@@ -331,6 +331,7 @@ Request:
 
 Rules:
 - Google email must match invite email.
+- A Google account already linked to another Budget account returns `409 CONFLICT`. The invite remains pending.
 - When Google provides a profile picture, backend stores it in `users.avatar_url` and returns it as `avatar_url` in auth/profile responses.
 
 Response `201`: same shape as password accept. The current sign-in method is
