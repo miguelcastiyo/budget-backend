@@ -10,10 +10,10 @@ if (getenv('BACKEND_E2E_TEST') !== '1' || !preg_match('/^mysql:.*(?:^|;)dbname=b
 }
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/support/SoftwareAuthenticator.php';
-if (($argv[1] ?? '') === 'request-mail') {
+if (($argv[1] ?? '') === 'request') {
     $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
     $body = json_encode($input['payload'], JSON_THROW_ON_ERROR);
-    $request = new App\Http\Request('POST', $input['path'], $body, [], $input['cookies'], [], [], $input['headers']);
+    $request = new App\Http\Request($input['method'] ?? 'POST', $input['path'], $body, [], $input['cookies'], [], [], $input['headers']);
     $response = App\Core\App::serve($request);
     echo json_encode([$response->status, json_decode($response->body, true, flags: JSON_THROW_ON_ERROR)], JSON_THROW_ON_ERROR);
     exit;
@@ -92,6 +92,52 @@ function expectStatus(array $response, int $status, string $context): void {
     check($response[0] === $status, $context . ': expected HTTP ' . $status . ', got ' . $response[0] . ' ' . json_encode($response[1]));
 }
 
+function writeEncryptedRecordsConcurrently(PDO $pdo, int $userId, array $requests): array {
+    $workers = [];
+    $pdo->beginTransaction();
+    try {
+        $gate = $pdo->prepare('SELECT user_id FROM encrypted_record_sync_state WHERE user_id = ? LOCK IN SHARE MODE');
+        $gate->execute([$userId]);
+        check((int) $gate->fetchColumn() === $userId, 'missing encrypted sync row for concurrent write test');
+        foreach ($requests as $input) {
+            $worker = proc_open([PHP_BINARY, __FILE__, 'request'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR], $pipes);
+            check(is_resource($worker), 'could not start encrypted write worker');
+            $workers[] = [$worker, $pipes];
+            fwrite($pipes[0], json_encode($input, JSON_THROW_ON_ERROR));
+            fclose($pipes[0]);
+        }
+
+        // Hold a shared lock until both independent requests reach the sequence row.
+        $deadline = microtime(true) + 5;
+        do {
+            $waiting = array_filter($pdo->query('SHOW FULL PROCESSLIST')->fetchAll(PDO::FETCH_ASSOC), static function (array $row): bool {
+                $sql = (string) $row['Info'];
+                return $row['db'] === 'budget_backend_e2e_test'
+                    && str_contains($sql, 'encrypted_record_sync_state')
+                    && (str_contains($sql, 'ON DUPLICATE KEY UPDATE') || str_contains($sql, 'FOR UPDATE'));
+            });
+            $running = array_filter($workers, static fn(array $worker): bool => proc_get_status($worker[0])['running']);
+            if (count($waiting) === count($workers) || count($running) < count($workers)) {
+                break;
+            }
+            usleep(10000);
+        } while (microtime(true) < $deadline);
+        check(count($waiting) === count($workers) || count($running) < count($workers), 'encrypted writes did not reach the sync lock');
+        $pdo->commit();
+
+        return array_map(static fn(array $worker): array =>
+            json_decode(stream_get_contents($worker[1][1]), true, flags: JSON_THROW_ON_ERROR), $workers);
+    } finally {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        foreach ($workers as [$worker, $pipes]) {
+            fclose($pipes[1]);
+            proc_close($worker);
+        }
+    }
+}
+
 /** @return list<int> */
 function confirmResetsConcurrently(string $token, array $passwords): array {
     $workers = [];
@@ -166,7 +212,7 @@ function requestMailInWorker(
         }
         $path = '/api/v1' . $path;
         $worker = proc_open(
-            [PHP_BINARY, __FILE__, 'request-mail'],
+            [PHP_BINARY, __FILE__, 'request'],
             [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR],
             $pipes,
             null,
@@ -377,6 +423,30 @@ try {
         'idempotency_key' => 'mut_' . bin2hex(random_bytes(12)),
     ], $cookie, $csrf), 404, 'case-variant record update');
 
+    $legacyId = 'mig:Transaction:' . $suffix;
+    $legacyEnvelope = array_replace($envelope, ['record_id' => $legacyId]);
+    expectStatus(request('POST', '/me/encrypted-records', [
+        'envelope' => $legacyEnvelope,
+        'idempotency_key' => 'mut_legacy_create_' . $suffix,
+    ], $cookie, $csrf), 201, 'legacy record creation');
+    $legacyPath = '/me/encrypted-records/' . rawurlencode($legacyId);
+    $legacyRecord = request('GET', $legacyPath, null, $cookie);
+    expectStatus($legacyRecord, 200, 'encoded legacy record retrieval');
+    check($legacyRecord[1]['record_id'] === $legacyId, 'route encoding changed the legacy record ID');
+    expectStatus(request('GET', '/me/encrypted-records/' . $legacyId, null, $cookie), 200, 'literal legacy record retrieval');
+    expectStatus(request('GET', '/me/encrypted-records/' . rawurlencode(rawurlencode($legacyId)), null, $cookie), 422, 'double-encoded legacy record ID');
+    expectStatus(request('PUT', $legacyPath, [
+        'envelope' => array_replace($legacyEnvelope, ['record_revision' => 2]),
+        'expected_revision' => 1,
+        'idempotency_key' => 'mut_legacy_update_' . $suffix,
+    ], $cookie, $csrf), 200, 'encoded legacy record update');
+    $legacyDeleted = request('DELETE', $legacyPath, [
+        'expected_revision' => 2,
+        'idempotency_key' => 'mut_legacy_delete_' . $suffix,
+    ], $cookie, $csrf);
+    expectStatus($legacyDeleted, 200, 'encoded legacy record deletion');
+    check($legacyDeleted[1]['deleted'] === true && $legacyDeleted[1]['record_id'] === $legacyId, 'wrong legacy tombstone');
+
     $batchEnvelope = array_replace($envelope, ['record_id' => 'rec_' . bin2hex(random_bytes(12))]);
     $batch = [
         'idempotency_key' => 'batch_' . bin2hex(random_bytes(12)),
@@ -392,6 +462,35 @@ try {
     $batchConflict = request('POST', '/me/encrypted-records/batch', array_replace($batch, ['creates' => []]), $cookie, $csrf);
     expectStatus($batchConflict, 409, 'batch key reused with a different payload');
     check(($batchConflict[1]['error']['code'] ?? '') === 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 'unexpected batch key conflict code');
+
+    $singleUpdate = [
+        'envelope' => array_replace($envelope, ['record_revision' => 2]),
+        'expected_revision' => 1,
+        'idempotency_key' => 'mut_race_single_' . $suffix,
+    ];
+    $batchUpdate = [
+        'idempotency_key' => 'batch_race_' . $suffix,
+        'creates' => [],
+        'updates' => [[
+            'envelope' => array_replace($batchEnvelope, ['record_revision' => 2]),
+            'expected_revision' => 1,
+            'idempotency_key' => 'mut_race_batch_' . $suffix,
+        ]],
+        'tombstones' => [],
+    ];
+    $session = ['cookies' => ['sid' => substr($cookie, strlen('sid='))], 'headers' => ['X-CSRF-Token' => $csrf]];
+    [$singleResult, $batchResult] = writeEncryptedRecordsConcurrently($pdo, $users[0][0], [
+        ['method' => 'PUT', 'path' => '/api/v1/me/encrypted-records/' . $recordId, 'payload' => $singleUpdate] + $session,
+        ['method' => 'POST', 'path' => '/api/v1/me/encrypted-records/batch', 'payload' => $batchUpdate] + $session,
+    ]);
+    expectStatus($singleResult, 200, 'concurrent encrypted single update');
+    expectStatus($batchResult, 200, 'concurrent encrypted batch update');
+    $lastSequence = (int) $batchCreated[1]['records'][0]['sync_sequence'];
+    $sync = request('GET', '/me/encrypted-records/sync?after=' . $lastSequence, null, $cookie);
+    expectStatus($sync, 200, 'sync after concurrent encrypted updates');
+    $changes = $sync[1]['changes'];
+    check(array_column($changes, 'sync_sequence') === [(string) ($lastSequence + 1), (string) ($lastSequence + 2)], 'concurrent writes must have consecutive sync sequences');
+    check(array_column($changes, 'record_revision', 'record_id') == [$recordId => 2, $batchEnvelope['record_id'] => 2], 'sync did not return both concurrent updates');
 
     $other = request('POST', '/auth/sessions/password', ['email' => $users[1][1], 'password' => $password]);
     expectStatus($other, 200, 'second user login');

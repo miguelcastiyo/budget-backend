@@ -59,7 +59,7 @@ final class EncryptedRecordService
         [$userId, $vaultId] = $this->requireVault($auth);
         $mutation = $this->prepareMutation($vaultId, $operation, $payload, $recordId);
         [$row, $replayed] = (new SessionTransaction($this->pdo))->run(function () use ($userId, $operation, $mutation): array {
-            $this->records->ensureSyncState($userId);
+            $this->records->lockSyncStateForWrite($userId);
             return $this->applyMutation($userId, $operation, $mutation);
         });
 
@@ -87,7 +87,6 @@ final class EncryptedRecordService
         [$userId] = $this->requireVault($auth);
         $cursor = $this->cursor($after);
         $pageSize = $this->limit($limit);
-        $this->records->ensureSyncState($userId);
         // Read before the page query. Sequences are allocated under a row lock
         // held until commit, so every record at or below this value is
         // already committed and visible to the page query.
@@ -123,6 +122,7 @@ final class EncryptedRecordService
         }
 
         return (new SessionTransaction($this->pdo))->run(function () use ($userId, $vaultId, $batchKey, $requestDigest, $operations, $payload): array {
+            $this->records->lockSyncStateForWrite($userId);
             // Claim the key before locking records. The placeholder and final result commit together.
             $claim = $this->pdo->prepare(
                 "INSERT INTO encrypted_record_batches (user_id, idempotency_key, request_digest, result_json)
@@ -151,7 +151,6 @@ final class EncryptedRecordService
                 return $result;
             }
 
-            $this->records->ensureSyncState($userId);
             $results = [];
             foreach ($operations as $key => $operation) {
                 foreach ($payload[$key] as $item) {

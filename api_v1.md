@@ -97,7 +97,7 @@ returns `422` and rolls back any other writes in the same batch.
 
 The visible envelope metadata is limited to the opaque `vault_id` and `record_id`, envelope version `1`, record revision, Base64URL AES-GCM IV/ciphertext, deletion state, and a per-user monotonic sync sequence. The backend never decrypts, searches, validates, logs, or interprets financial meaning. Ciphertext is stored as binary with a 262,144-byte maximum and may reveal approximate plaintext size.
 
-`record_id` is case-sensitive. Use its original spelling for lookups, mutations, and encrypted envelopes.
+`record_id` is case-sensitive. Use its original spelling in encrypted envelopes and URL-encode it once when sending it as a path segment. For example, the stored record ID `mig:transaction:123` can be addressed as `mig%3Atransaction%3A123`.
 
 Updates require `expected_revision` and an envelope revision exactly one higher. Single and batch writes use the same per-record conflict rules. A stale update or delete returns `ENCRYPTED_RECORD_REVISION_CONFLICT` with `current_revision` in the error details. A nonmatching write against a deleted record returns `ENCRYPTED_RECORD_TOMBSTONED`. Exact per-record retries return the recorded result without advancing its revision or sync sequence. Deletes retain sync-visible tombstones, and record IDs are never reusable. Sync uses `after` plus bounded cursor pagination and is compacted: each record changed after the cursor is returned once at its latest revision. Omitted/zero `after` returns a snapshot of live records for a client starting from empty state (tombstones omitted from that first page); clients must replace, not merge, local state when syncing from `0`. On the final page `next_cursor` advances to the account's current sequence.
 

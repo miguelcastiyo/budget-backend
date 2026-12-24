@@ -79,6 +79,10 @@ DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
 The script creates accounts and records and does not remove them. Never point
 it at application data.
 
+The encrypted-record checks use URL-encoded legacy IDs for reads, updates, and
+deletes. A concurrent single update and batch update for the same account
+must both commit and appear in sync with consecutive sequence numbers.
+
 When dependencies change, verify the HTTP fields the client relies on for the
 affected journey. Quick Unlock's HTTP test checks that an active credential
 and its pending replacement each get the correct stored PRF input under

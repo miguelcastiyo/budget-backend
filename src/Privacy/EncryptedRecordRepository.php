@@ -12,9 +12,14 @@ final class EncryptedRecordRepository
     {
     }
 
-    public function ensureSyncState(int $userId): void
+    /** Acquire the sequence row exclusively before locking any batch or record rows. */
+    public function lockSyncStateForWrite(int $userId): void
     {
-        $stmt = $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)');
+        // Updating a duplicate takes the write lock without advancing the sequence.
+        $stmt = $this->pdo->prepare(
+            'INSERT INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)
+             ON DUPLICATE KEY UPDATE next_sync_sequence = next_sync_sequence'
+        );
         $stmt->execute([':user_id' => $userId]);
     }
 
