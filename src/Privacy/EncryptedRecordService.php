@@ -28,41 +28,7 @@ final class EncryptedRecordService
     /** @param array<string,mixed> $payload @return array<string,mixed> */
     public function create(AuthContext $auth, array $payload, ?Request $request = null): array
     {
-        $userId = $this->guard($auth);
-        $envelope = $this->validateEnvelope($payload['envelope'] ?? null, $userId, 1);
-        $mutationId = $this->mutationId($payload['idempotency_key'] ?? null);
-        $digest = $this->digest($envelope, $mutationId);
-        $this->pdo->beginTransaction();
-        try {
-            $this->records->ensureSyncState($userId);
-            $existing = $this->records->findForUpdate($userId, $envelope['record_id']);
-            if ($existing !== null) {
-                if (!$this->sameMutation($existing, $mutationId, $digest) && (int) $existing['is_deleted'] === 1) {
-                    throw new HttpException(409, 'ENCRYPTED_RECORD_TOMBSTONED', 'Encrypted record identity cannot be reused');
-                }
-                if ($this->sameMutation($existing, $mutationId, $digest)) {
-                    $result = $this->output($existing) + ['idempotent' => true];
-                    $this->pdo->commit();
-                    return $result;
-                }
-                throw new HttpException(409, 'ENCRYPTED_RECORD_ALREADY_EXISTS', 'Encrypted record already exists');
-            }
-            $envelope['sync_sequence'] = $this->records->nextSyncSequence($userId);
-            $envelope['mutation_id'] = $mutationId;
-            $envelope['digest'] = $digest;
-            $this->records->insert($userId, $envelope);
-            $row = $this->records->findForUpdate($userId, $envelope['record_id']);
-            $this->pdo->commit();
-            if ($request !== null && $row !== null) $this->auditMutation($request, $auth, 'encrypted_record.created', $row);
-            return $this->output($row ?? $envelope);
-        } catch (HttpException|PDOException $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            if ($e instanceof PDOException && ($e->errorInfo[0] ?? '') === '23000') throw new HttpException(409, 'ENCRYPTED_RECORD_ALREADY_EXISTS', 'Encrypted record already exists');
-            throw $e;
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
+        return $this->writeSingle($auth, 'create', $payload, null, $request);
     }
 
     /** @return array<string,mixed> */
@@ -78,60 +44,38 @@ final class EncryptedRecordService
     /** @param array<string,mixed> $payload @return array<string,mixed> */
     public function update(AuthContext $auth, string $recordId, array $payload, ?Request $request = null): array
     {
-        $userId = $this->guard($auth);
-        $this->validateRecordId($recordId);
-        $expected = $this->expectedRevision($payload['expected_revision'] ?? null);
-        $envelope = $this->validateEnvelope($payload['envelope'] ?? null, $userId, $expected + 1, $recordId);
-        $mutationId = $this->mutationId($payload['idempotency_key'] ?? null);
-        $digest = $this->digest($envelope, $mutationId);
-        $this->pdo->beginTransaction();
-        try {
-            $this->records->ensureSyncState($userId);
-            $existing = $this->records->findForUpdate($userId, $recordId);
-            if ($existing === null) throw new HttpException(404, 'ENCRYPTED_RECORD_NOT_FOUND', 'Encrypted record not found');
-            if ($this->sameMutation($existing, $mutationId, $digest)) { $this->pdo->commit(); return $this->output($existing) + ['idempotent' => true]; }
-            if ((int) $existing['is_deleted'] === 1) throw new HttpException(409, 'ENCRYPTED_RECORD_TOMBSTONED', 'Encrypted record is deleted');
-            if ((int) $existing['record_revision'] !== $expected) throw new HttpException(409, 'ENCRYPTED_RECORD_REVISION_CONFLICT', 'Encrypted record revision conflict', [['field' => 'current_revision', 'message' => (string) $existing['record_revision']]]);
-            $envelope['sync_sequence'] = $this->records->nextSyncSequence($userId);
-            $envelope['mutation_id'] = $mutationId;
-            $envelope['digest'] = $digest;
-            $this->records->update($userId, $recordId, $envelope);
-            $row = $this->records->findForUpdate($userId, $recordId);
-            $this->pdo->commit();
-            if ($request !== null && $row !== null) $this->auditMutation($request, $auth, 'encrypted_record.updated', $row);
-            return $this->output($row ?? $envelope);
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
+        return $this->writeSingle($auth, 'update', $payload, $recordId, $request);
     }
 
     /** @param array<string,mixed> $payload @return array<string,mixed> */
     public function delete(AuthContext $auth, string $recordId, array $payload, ?Request $request = null): array
     {
+        return $this->writeSingle($auth, 'delete', $payload, $recordId, $request);
+    }
+
+    private function writeSingle(AuthContext $auth, string $operation, array $payload, ?string $recordId, ?Request $request): array
+    {
         $userId = $this->guard($auth);
-        $this->validateRecordId($recordId);
-        $expected = $this->expectedRevision($payload['expected_revision'] ?? null);
-        $mutationId = $this->mutationId($payload['idempotency_key'] ?? null);
-        $digest = hash('sha256', $recordId . '|' . $expected . '|' . $mutationId);
+        $mutation = $this->prepareMutation($userId, $operation, $payload, $recordId);
         $this->pdo->beginTransaction();
         try {
             $this->records->ensureSyncState($userId);
-            $existing = $this->records->findForUpdate($userId, $recordId);
-            if ($existing === null) throw new HttpException(404, 'ENCRYPTED_RECORD_NOT_FOUND', 'Encrypted record not found');
-            if ($this->sameMutation($existing, $mutationId, $digest)) { $this->pdo->commit(); return $this->output($existing) + ['idempotent' => true]; }
-            if ((int) $existing['is_deleted'] === 1) throw new HttpException(409, 'ENCRYPTED_RECORD_TOMBSTONED', 'Encrypted record is deleted');
-            if ((int) $existing['record_revision'] !== $expected) throw new HttpException(409, 'ENCRYPTED_RECORD_REVISION_CONFLICT', 'Encrypted record revision conflict');
-            $data = ['vault_id' => (string) $existing['vault_id'], 'record_id' => $recordId, 'envelope_version' => (int) $existing['envelope_version'], 'record_revision' => $expected + 1, 'sync_sequence' => $this->records->nextSyncSequence($userId), 'mutation_id' => $mutationId, 'digest' => $digest, 'is_deleted' => 1, 'iv' => null, 'ciphertext' => null];
-            $this->records->tombstone($userId, $recordId, $data);
-            $row = $this->records->findForUpdate($userId, $recordId);
+            [$row, $replayed] = $this->applyMutation($userId, $operation, $mutation);
             $this->pdo->commit();
-            if ($request !== null && $row !== null) $this->auditMutation($request, $auth, 'encrypted_record.deleted', $row);
-            return $this->output($row ?? $data);
         } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
             throw $e;
         }
+
+        if ($replayed) {
+            return $this->output($row) + ['idempotent' => true];
+        }
+        if ($request !== null) {
+            $this->auditMutation($request, $auth, 'encrypted_record.' . $operation . 'd', $row);
+        }
+        return $this->output($row);
     }
 
     /**
@@ -171,7 +115,8 @@ final class EncryptedRecordService
     {
         $userId = $this->guard($auth);
         $batchKey = $this->mutationId($payload['idempotency_key'] ?? null);
-        foreach (['creates', 'updates', 'tombstones'] as $key) {
+        $operations = ['creates' => 'create', 'updates' => 'update', 'tombstones' => 'delete'];
+        foreach (array_keys($operations) as $key) {
             if (!is_array($payload[$key] ?? null)) {
                 throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
             }
@@ -216,32 +161,117 @@ final class EncryptedRecordService
 
             $this->records->ensureSyncState($userId);
             $results = [];
-            foreach ($payload['creates'] as $item) {
-                if (!is_array($item)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
-                $envelope = $this->validateEnvelope($item['envelope'] ?? null, $userId, 1);
-                $mutationId = $this->mutationId($item['idempotency_key'] ?? null); $digest = $this->digest($envelope, $mutationId);
-                $row = $this->records->findForUpdate($userId, $envelope['record_id']);
-                if ($row !== null) { if (!$this->sameMutation($row, $mutationId, $digest)) throw new HttpException(409, 'ENCRYPTED_RECORD_ALREADY_EXISTS', 'Encrypted record already exists'); $results[]=$this->output($row); continue; }
-                $envelope['sync_sequence']=$this->records->nextSyncSequence($userId); $envelope['mutation_id']=$mutationId; $envelope['digest']=$digest;
-                $this->records->insert($userId,$envelope); $results[]=$this->output($this->records->findForUpdate($userId,$envelope['record_id']) ?? $envelope);
-            }
-            foreach ($payload['updates'] as $item) {
-                if (!is_array($item)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
-                $expected=$this->expectedRevision($item['expected_revision'] ?? null); $raw=$item['envelope'] ?? null; $recordId=is_array($raw)?(string)($raw['record_id']??''):''; $this->validateRecordId($recordId);
-                $envelope=$this->validateEnvelope($raw,$userId,$expected+1,$recordId); $mutationId=$this->mutationId($item['idempotency_key']??null); $digest=$this->digest($envelope,$mutationId); $row=$this->records->findForUpdate($userId,$recordId);
-                if ($row===null) throw new HttpException(404,'ENCRYPTED_RECORD_NOT_FOUND','Encrypted record not found'); if ($this->sameMutation($row,$mutationId,$digest)) { $results[]=$this->output($row); continue; } if ((int)$row['is_deleted']===1 || (int)$row['record_revision']!==$expected) throw new HttpException(409,'ENCRYPTED_RECORD_REVISION_CONFLICT','Encrypted record revision conflict');
-                $envelope['sync_sequence']=$this->records->nextSyncSequence($userId); $envelope['mutation_id']=$mutationId; $envelope['digest']=$digest; $this->records->update($userId,$recordId,$envelope); $results[]=$this->output($this->records->findForUpdate($userId,$recordId)??$envelope);
-            }
-            foreach ($payload['tombstones'] as $item) {
-                if (!is_array($item)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid'); $recordId=(string)($item['record_id']??''); $this->validateRecordId($recordId); $expected=$this->expectedRevision($item['expected_revision']??null); $mutationId=$this->mutationId($item['idempotency_key']??null); $digest=hash('sha256',$recordId.'|'.$expected.'|'.$mutationId); $row=$this->records->findForUpdate($userId,$recordId);
-                if ($row===null) throw new HttpException(404,'ENCRYPTED_RECORD_NOT_FOUND','Encrypted record not found'); if ($this->sameMutation($row,$mutationId,$digest)) { $results[]=$this->output($row); continue; } if ((int)$row['is_deleted']===1 || (int)$row['record_revision']!==$expected) throw new HttpException(409,'ENCRYPTED_RECORD_REVISION_CONFLICT','Encrypted record revision conflict'); $data=['vault_id'=>(string)$row['vault_id'],'record_id'=>$recordId,'envelope_version'=>(int)$row['envelope_version'],'record_revision'=>$expected+1,'sync_sequence'=>$this->records->nextSyncSequence($userId),'mutation_id'=>$mutationId,'digest'=>$digest,'is_deleted'=>1,'iv'=>null,'ciphertext'=>null]; $this->records->tombstone($userId,$recordId,$data); $results[]=$this->output($this->records->findForUpdate($userId,$recordId)??$data);
+            foreach ($operations as $key => $operation) {
+                foreach ($payload[$key] as $item) {
+                    if (!is_array($item)) {
+                        throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
+                    }
+                    $mutation = $this->prepareMutation($userId, $operation, $item);
+                    [$row] = $this->applyMutation($userId, $operation, $mutation);
+                    $results[] = $this->output($row);
+                }
             }
             $result = ['records' => $results, 'idempotent' => false];
             $save = $this->pdo->prepare('UPDATE encrypted_record_batches SET result_json = :result WHERE id = :id');
             $save->execute([':id' => $batch['id'], ':result' => json_encode($result, JSON_THROW_ON_ERROR)]);
             $this->pdo->commit();
             return $result;
-        } catch (\Throwable $e) { if ($this->pdo->inTransaction()) $this->pdo->rollBack(); throw $e; }
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * @return array{record_id:string,expected_revision:int|null,envelope:array|null,mutation_id:string,digest:string}
+     */
+    private function prepareMutation(int $userId, string $operation, array $payload, ?string $recordId = null): array
+    {
+        $raw = $payload['envelope'] ?? null;
+        $expected = null;
+        $envelope = null;
+        if ($operation === 'create') {
+            $envelope = $this->validateEnvelope($raw, $userId, 1);
+            $recordId = $envelope['record_id'];
+        } else {
+            $recordId ??= $operation === 'delete'
+                ? ($payload['record_id'] ?? '')
+                : (is_array($raw) ? ($raw['record_id'] ?? '') : '');
+            $this->validateRecordId(is_string($recordId) ? $recordId : '');
+            $expected = $this->expectedRevision($payload['expected_revision'] ?? null);
+            if ($operation === 'update') {
+                $envelope = $this->validateEnvelope($raw, $userId, $expected + 1, $recordId);
+            }
+        }
+        $mutationId = $this->mutationId($payload['idempotency_key'] ?? null);
+        return [
+            'record_id' => $recordId,
+            'expected_revision' => $expected,
+            'envelope' => $envelope,
+            'mutation_id' => $mutationId,
+            'digest' => $envelope === null
+                ? hash('sha256', $recordId . '|' . $expected . '|' . $mutationId)
+                : $this->digest($envelope, $mutationId),
+        ];
+    }
+
+    /** Run inside the caller's transaction. Returns the persisted row and whether it was replayed. */
+    private function applyMutation(int $userId, string $operation, array $mutation): array
+    {
+        $recordId = $mutation['record_id'];
+        $expected = $mutation['expected_revision'];
+        $row = $this->records->findForUpdate($userId, $recordId);
+
+        if ($row !== null && $this->sameMutation($row, $mutation['mutation_id'], $mutation['digest'])) {
+            return [$row, true];
+        }
+        if ($row !== null && (int) $row['is_deleted'] === 1) {
+            throw new HttpException(409, 'ENCRYPTED_RECORD_TOMBSTONED',
+                $operation === 'create' ? 'Encrypted record identity cannot be reused' : 'Encrypted record is deleted');
+        }
+        if ($operation === 'create') {
+            if ($row !== null) {
+                throw new HttpException(409, 'ENCRYPTED_RECORD_ALREADY_EXISTS', 'Encrypted record already exists');
+            }
+        } elseif ($row === null) {
+            throw new HttpException(404, 'ENCRYPTED_RECORD_NOT_FOUND', 'Encrypted record not found');
+        } elseif ((int) $row['record_revision'] !== $expected) {
+            throw new HttpException(409, 'ENCRYPTED_RECORD_REVISION_CONFLICT', 'Encrypted record revision conflict', [
+                ['field' => 'current_revision', 'message' => (string) $row['record_revision']],
+            ]);
+        }
+
+        $data = $mutation['envelope'] ?? [
+            'vault_id' => (string) $row['vault_id'],
+            'record_id' => $recordId,
+            'envelope_version' => (int) $row['envelope_version'],
+            'record_revision' => $expected + 1,
+            'iv' => null,
+            'ciphertext' => null,
+        ];
+        $data['is_deleted'] = $operation === 'delete' ? 1 : 0;
+        $data['sync_sequence'] = $this->records->nextSyncSequence($userId);
+        $data['mutation_id'] = $mutation['mutation_id'];
+        $data['digest'] = $mutation['digest'];
+
+        if ($operation === 'create') {
+            try {
+                $this->records->insert($userId, $data);
+            } catch (PDOException $e) {
+                if ((int) ($e->errorInfo[1] ?? 0) === 1062) {
+                    throw new HttpException(409, 'ENCRYPTED_RECORD_ALREADY_EXISTS', 'Encrypted record already exists');
+                }
+                throw $e;
+            }
+        } elseif ($operation === 'update') {
+            $this->records->update($userId, $recordId, $data);
+        } else {
+            $this->records->tombstone($userId, $recordId, $data);
+        }
+
+        return [$this->records->findForUpdate($userId, $recordId) ?? $data, false];
     }
 
     /** Object key order is immaterial. Mutation lists retain their original order. */

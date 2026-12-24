@@ -1009,6 +1009,10 @@ paths:
         A matching retry returns the stored result. Reusing a retained key for
         a different request, or for a request whose original payload cannot
         be verified, returns ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT.
+        Per-record conflicts follow the single-record rules. A stale revision
+        returns ENCRYPTED_RECORD_REVISION_CONFLICT with current_revision in the
+        details. A write against a tombstone returns ENCRYPTED_RECORD_TOMBSTONED
+        unless it exactly replays the recorded mutation.
       security:
         - cookieAuth: []
         - sessionTokenAuth: []
