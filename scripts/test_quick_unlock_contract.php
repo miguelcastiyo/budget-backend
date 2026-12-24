@@ -53,6 +53,31 @@ $sample = random_bytes(32);
 $encoded = rtrim(strtr(base64_encode($sample), '+/', '-_'), '=');
 $decoded = App\Security\WebAuthnRelyingParty::binary($encoded, 'prf_input', 32, 32);
 if (!hash_equals($sample, $decoded)) $fail('base64url PRF input decoding failed');
+// The browser only returns a PRF output when an evalByCredential key equals an allowCredentials
+// id. This runs the installed webauthn-lib, so a library change in how it encodes either side
+// fails here and not on a phone. (webauthn-lib 5.3.19 started encoding the key itself, and the
+// already-encoded id we passed became a key no credential matched.)
+$prfInputs = [];
+$credentials = [];
+foreach ([random_bytes(16), random_bytes(32) . "\xfb\xff"] as $rawId) {
+    $prfInputs[App\Security\WebAuthnRelyingParty::b64($rawId)] = random_bytes(32);
+    $credentials[] = ['descriptor' => Webauthn\PublicKeyCredentialDescriptor::create('public-key', $rawId, ['internal']), 'prf_input' => $prfInputs[App\Security\WebAuthnRelyingParty::b64($rawId)]];
+}
+$requestOptions = App\Privacy\QuickUnlockService::assertionRequestOptions(random_bytes(32), 'localhost', $credentials);
+$browserJson = json_decode((new App\Security\WebAuthnRelyingParty(App\Core\Config::load($root)))->serialize($requestOptions), true, 512, JSON_THROW_ON_ERROR);
+$allowIds = array_map(static fn (array $item): string => (string) $item['id'], $browserJson['allowCredentials'] ?? []);
+$evalByCredential = $browserJson['extensions']['prf']['evalByCredential'] ?? [];
+sort($allowIds);
+$evalKeys = array_map('strval', array_keys($evalByCredential));
+sort($evalKeys);
+$expectedIds = array_keys($prfInputs);
+sort($expectedIds);
+if ($allowIds !== $expectedIds) $fail('Quick Unlock allowCredentials ids are not the base64url credential ids: ' . json_encode($allowIds));
+if ($evalKeys !== $allowIds) $fail('Quick Unlock evalByCredential keys do not match allowCredentials ids, so the browser returns no PRF output: ' . json_encode(['allow' => $allowIds, 'evalByCredential' => $evalKeys]));
+foreach ($prfInputs as $id => $input) {
+    $first = $evalByCredential[$id]['first'] ?? null;
+    if (!is_string($first) || !hash_equals($input, App\Security\WebAuthnRelyingParty::binary($first, 'prf_input', 32, 32))) $fail('Quick Unlock evalByCredential does not carry the stored PRF input for ' . $id);
+}
 // Production must fail closed when relying-party settings are missing.
 putenv('APP_ENV=production'); putenv('WEBAUTHN_RP_ID='); putenv('WEBAUTHN_ALLOWED_ORIGINS=');
 foreach (['rpId' => 'WEBAUTHN_RP_ID_NOT_CONFIGURED', 'origins' => 'WEBAUTHN_RP_ID_NOT_CONFIGURED'] as $method => $code) {

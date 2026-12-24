@@ -102,9 +102,32 @@ final class QuickUnlockService
     {
         $this->requireVault($auth);
         $rows=$this->repository->activeForDevice($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId)); if ($rows===[]) throw new HttpException(404,'QUICK_UNLOCK_NOT_ENROLLED','Quick Unlock is not enrolled on this device');
-        $challenge=random_bytes(32); $builder=PseudoRandomFunctionInputExtensionBuilder::create(); $allow=[]; foreach($rows as $row){$id=(string)$row['credential_id'];$record=$this->relyingParty->deserialize((string)$row['credential_record'],\Webauthn\CredentialRecord::class);$allow[]=$record->getPublicKeyCredentialDescriptor();$builder->withCredentialInputs(WebAuthnRelyingParty::b64($id),(string)$row['prf_input']);}
-        $options=PublicKeyCredentialRequestOptions::create($challenge,$this->relyingParty->rpId(),$allow,'required',60000,AuthenticationExtensions::create([$builder->build()]));
+        $credentials = [];
+        foreach ($rows as $row) {
+            $record = $this->relyingParty->deserialize((string) $row['credential_record'], \Webauthn\CredentialRecord::class);
+            $credentials[] = ['descriptor' => $record->getPublicKeyCredentialDescriptor(), 'prf_input' => (string) $row['prf_input']];
+        }
+        $options = self::assertionRequestOptions(random_bytes(32), $this->relyingParty->rpId(), $credentials);
         return $this->saveOptions($auth, self::PURPOSE_ASSERT, $options);
+    }
+
+    /**
+     * Assertion options that give each allowed credential its own PRF input. The browser matches
+     * `evalByCredential` keys to `allowCredentials` ids; a key that matches none means no PRF output
+     * and Quick Unlock fails. The builder base64url-encodes the raw credential id itself, so the
+     * key is taken from the descriptor's raw id and must not be encoded here.
+     *
+     * @param list<array{descriptor: PublicKeyCredentialDescriptor, prf_input: string}> $credentials
+     */
+    public static function assertionRequestOptions(string $challenge, string $rpId, array $credentials): PublicKeyCredentialRequestOptions
+    {
+        $builder = PseudoRandomFunctionInputExtensionBuilder::create();
+        $allow = [];
+        foreach ($credentials as $credential) {
+            $allow[] = $credential['descriptor'];
+            $builder->withCredentialInputs($credential['descriptor']->id, $credential['prf_input']);
+        }
+        return PublicKeyCredentialRequestOptions::create($challenge, $rpId, $allow, 'required', 60000, AuthenticationExtensions::create([$builder->build()]));
     }
 
     public function status(AuthContext $auth): array

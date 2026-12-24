@@ -787,6 +787,11 @@ activation must decode to exactly 40 bytes. PRF output, the derived Quick Unlock
 key, Vault key, passphrase, Recovery Code, and financial plaintext never cross
 the API.
 
+Assertion options send each credential's PRF input in
+`extensions.prf.evalByCredential`, keyed by the same base64url credential ID as
+its `allowCredentials` entry. The browser returns PRF output only for a key that
+matches an allowed credential, so a mismatch makes Quick Unlock fail.
+
 Registration uses the PRF input saved with its challenge. Completion may omit
 the repeated `prf_input`. A supplied value must match the original input.
 
