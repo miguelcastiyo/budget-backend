@@ -32,7 +32,7 @@ final class PasskeyController
 
     public function registrationOptions(Request $request): Response
     {
-        return Response::json($this->service->registrationOptions($this->auth->requireAuth($request)));
+        return Response::json($this->service->registrationOptions($this->auth->requireAuth($request)))->withHeader('Cache-Control', 'no-store');
     }
 
     public function registrationComplete(Request $request): Response
@@ -43,7 +43,7 @@ final class PasskeyController
 
     public function reauthOptions(Request $request): Response
     {
-        return Response::json($this->service->reauthOptions($this->auth->requireAuth($request)));
+        return Response::json($this->service->reauthOptions($this->auth->requireAuth($request)))->withHeader('Cache-Control', 'no-store');
     }
 
     public function delete(Request $request, array $params): Response

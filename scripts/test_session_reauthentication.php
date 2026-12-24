@@ -14,6 +14,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 }
 
 require __DIR__ . '/../src/bootstrap.php';
+putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 
 use App\Auth\InvitationRepository;
 use App\Auth\SessionIssuer;
@@ -105,7 +106,7 @@ try {
         $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => 'wrong-password']));
         throw new RuntimeException('wrong password was accepted');
     } catch (HttpException $e) {
-        if ($e->status !== 401 || $e->errorCode !== 'UNAUTHENTICATED') throw $e;
+        if ($e->status !== 401 || $e->errorCode !== 'REAUTH_VERIFICATION_FAILED') throw $e;
     }
 
     try {
@@ -115,8 +116,7 @@ try {
         if ($e->status !== 422 || $e->errorCode !== 'VALIDATION_ERROR') throw $e;
     }
 
-    // Reauthentication re-verifies the user on the existing session: it does not
-    // rotate the session or set a cookie, it records last_authenticated_at.
+    // Reauthentication keeps the main session and issues separate recent-auth proof.
     $backdated = '2000-01-01 00:00:00';
     $backdate = $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = :backdated WHERE session_id = :session_id');
     $backdate->execute([':backdated' => $backdated, ':session_id' => $sessionId]);
@@ -124,7 +124,8 @@ try {
 
     $response = $application->reauthenticate(requestFor($sessionToken, $csrfToken, ['method' => 'password', 'password' => $password]));
     if ($response->status !== 200 || json_decode($response->body, true) !== ['status' => 'reauthenticated']) throw new RuntimeException('password reauthentication returned an unexpected response');
-    if (isset($response->headers['Set-Cookie'])) throw new RuntimeException('reauthentication must not replace the session cookie');
+    $cookies = $response->headers['Set-Cookie'] ?? [];
+    if (count($cookies) !== 1 || !str_starts_with($cookies[0], 'sid_recent=')) throw new RuntimeException('reauthentication must issue only the proof cookie');
 
     $sessionState->execute([':session_id' => $sessionId]);
     $state = $sessionState->fetch();
@@ -173,7 +174,11 @@ try {
     );
     $backdate->execute([':backdated' => $backdated, ':session_id' => $nativeSessionId]);
     $nativeResponse = $application->reauthenticate($nativeRequest);
-    if ($nativeResponse->status !== 200 || json_decode($nativeResponse->body, true) !== ['status' => 'reauthenticated']) throw new RuntimeException('native reauthentication returned an unexpected response');
+    $nativeBody = json_decode($nativeResponse->body, true);
+    if ($nativeResponse->status !== 200 || ($nativeBody['status'] ?? '') !== 'reauthenticated'
+        || empty($nativeBody['recent_auth_token']) || isset($nativeResponse->headers['Set-Cookie'])) {
+        throw new RuntimeException('native reauthentication returned an unexpected response');
+    }
     $sessionState->execute([':session_id' => $nativeSessionId]);
     $nativeState = $sessionState->fetch();
     if (!is_array($nativeState) || in_array($nativeState['last_authenticated_at'], [null, $backdated], true) || $nativeState['revoked_at'] !== null) throw new RuntimeException('native reauthentication did not refresh its session');
@@ -197,7 +202,7 @@ try {
     };
     $signIn = static function (string $password) use ($application, $email): App\Http\Response {
         $body = json_encode(['email' => $email, 'password' => $password, 'client_type' => 'native'], JSON_THROW_ON_ERROR);
-        return $application->passwordSignIn(new Request('POST', '/api/v1/auth/sessions/password', $body, [], [], [], [], []));
+        return $application->passwordSignIn(new Request('POST', '/api/v1/auth/sessions/password', $body, [], [], [], [], ['Origin' => 'http://localhost:3000', 'Content-Type' => 'application/json']));
     };
     try {
         $signIn($password);

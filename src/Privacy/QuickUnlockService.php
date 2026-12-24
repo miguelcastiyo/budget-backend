@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Privacy;
 
 use App\Auth\AuthContext;
+use App\Auth\SessionTransaction;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
@@ -74,8 +75,17 @@ final class QuickUnlockService
         catch (Throwable) { throw new HttpException(422,'WEBAUTHN_VERIFICATION_FAILED','WebAuthn verification failed'); }
         $wrapped = isset($payload['wrapped_vault_key']) ? $this->binary($payload['wrapped_vault_key'],'wrapped_vault_key',40,512) : null;
         $status = $wrapped === null ? 'pending' : 'active'; $quickId=Str::randomId('quick');
-        $recordJson=$this->serialize($record); $prfInput=$this->binary($payload['prf_input'] ?? null,'prf_input',32,32); $this->repository->insertCredential(['quick_unlock_id'=>$quickId,'user_id'=>$auth->userId(),'device_id'=>$auth->deviceId ?: $auth->sessionId,'credential_id'=>$credential->rawId,'credential_record'=>$recordJson,'signature_counter'=>$record->counter,'prf_input'=>$prfInput,'wrapped_vault_key'=>$wrapped ?? random_bytes(40),'status'=>$status]);
-        return ['quick_unlock_id'=>$quickId,'status'=>$status,'needs_activation'=>$status==='pending','profile_version'=>self::PROFILE];
+        $recordJson = $this->serialize($record);
+        $prfInput = $this->binary($payload['prf_input'] ?? null, 'prf_input', 32, 32);
+        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $quickId, $credential, $recordJson, $record, $prfInput, $wrapped, $status): void {
+            $this->repository->insertCredential([
+                'quick_unlock_id' => $quickId, 'user_id' => $auth->userId(),
+                'device_id' => $auth->deviceId ?: $auth->sessionId, 'credential_id' => $credential->rawId,
+                'credential_record' => $recordJson, 'signature_counter' => $record->counter,
+                'prf_input' => $prfInput, 'wrapped_vault_key' => $wrapped ?? random_bytes(40), 'status' => $status,
+            ]);
+        });
+        return ['quick_unlock_id' => $quickId, 'status' => $status, 'needs_activation' => $status === 'pending', 'profile_version' => self::PROFILE];
     }
 
     public function assertionOptions(AuthContext $auth, Request $request): array
@@ -105,7 +115,21 @@ final class QuickUnlockService
         return ['quick_unlock_id'=>(string)$row['quick_unlock_id'],'profile_version'=>self::PROFILE,'status'=>'active','prf_input'=>$this->b64((string)$row['prf_input']),'wrapped_vault_key'=>$this->b64($wrapped)];
     }
 
-    public function revoke(AuthContext $auth, Request $httpRequest, string $id): void { $this->interactive($auth);$this->recentAuth->requireRecentInteractiveSession($auth);if(!$this->repository->revoke($auth->userId(),$id))throw new HttpException(404,'QUICK_UNLOCK_NOT_FOUND','Quick Unlock credential not found');try{$this->audit->record($httpRequest,$auth->userId(),$auth->authType,'quick_unlock.revoked','quick_unlock',$id,['profile_version'=>self::PROFILE]);}catch(Throwable){/* The authorization revocation is already committed. */} }
+    public function revoke(AuthContext $auth, Request $httpRequest, string $id): void
+    {
+        $this->interactive($auth);
+        $this->recentAuth->requireRecentInteractiveSession($auth);
+        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $id): void {
+            if (!$this->repository->revoke($auth->userId(), $id)) {
+                throw new HttpException(404, 'QUICK_UNLOCK_NOT_FOUND', 'Quick Unlock credential not found');
+            }
+        });
+        try {
+            $this->audit->record($httpRequest, $auth->userId(), $auth->authType, 'quick_unlock.revoked', 'quick_unlock', $id, ['profile_version' => self::PROFILE]);
+        } catch (Throwable) {
+            // The revocation is already committed.
+        }
+    }
 
     /**
      * WebAuthn user.id for a Quick Unlock credential, one per account and device.

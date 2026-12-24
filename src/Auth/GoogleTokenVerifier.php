@@ -29,7 +29,7 @@ final class GoogleTokenVerifier
         $this->allowedClientIds = array_values(array_filter($parts, static fn(string $v): bool => $v !== ''));
     }
 
-    /** @return array{email:string,subject:string,name:?string,picture:?string} */
+    /** @return array{email:string,subject:string,name:?string,picture:?string,nonce:?string,auth_time:?int,issued_at:?int} */
     public function verifyIdToken(string $idToken): array
     {
         if ($idToken === '') {
@@ -101,6 +101,9 @@ final class GoogleTokenVerifier
             'subject' => $sub,
             'name' => $name !== '' ? $name : null,
             'picture' => $picture !== '' ? $picture : null,
+            'nonce' => is_string($payload['nonce'] ?? null) ? $payload['nonce'] : null,
+            'auth_time' => is_int($payload['auth_time'] ?? null) ? $payload['auth_time'] : null,
+            'issued_at' => is_int($payload['iat'] ?? null) ? $payload['iat'] : null,
         ];
     }
 

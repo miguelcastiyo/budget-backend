@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Controllers;
 
 use App\Auth\AuthContext;
+use App\Auth\SessionTransaction;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
 use App\Auth\AuthIdentityRepository;
@@ -344,8 +345,8 @@ final class ProfileController
 
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
         $googleEmail = strtolower((string) $googleIdentity['email']);
-        $this->methods->connectGoogle($ctx->userId(), (string) $googleIdentity['subject'], $googleEmail, true);
-        return $this->completeMethodMutation($request, $ctx, 'auth_method.connected', ['provider' => 'google']);
+        return $this->completeMethodMutation($request, $ctx, 'auth_method.connected', ['provider' => 'google'],
+            fn() => $this->methods->connectGoogle($ctx->userId(), (string) $googleIdentity['subject'], $googleEmail, true));
     }
 
     public function addPassword(Request $request): Response
@@ -353,49 +354,52 @@ final class ProfileController
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
         if (!(bool) $ctx->user['email_verified']) throw new HttpException(403, 'FORBIDDEN', 'A verified account email is required before adding password sign-in.');
         $password = (string) ($request->json()['password'] ?? '');
-        $this->methods->addPassword($ctx->userId(), PasswordPolicy::hash($password));
-        return $this->completeMethodMutation($request, $ctx, 'auth_method.connected', ['method' => 'password']);
+        $hash = PasswordPolicy::hash($password);
+        return $this->completeMethodMutation($request, $ctx, 'auth_method.connected', ['method' => 'password'],
+            fn() => $this->methods->addPassword($ctx->userId(), $hash));
     }
 
     public function changePassword(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
         $password = (string) ($request->json()['password'] ?? '');
-        $this->methods->changePassword($ctx->userId(), PasswordPolicy::hash($password));
-        return $this->completeMethodMutation($request, $ctx, 'auth_method.password_changed', ['method' => 'password']);
+        $hash = PasswordPolicy::hash($password);
+        return $this->completeMethodMutation($request, $ctx, 'auth_method.password_changed', ['method' => 'password'],
+            fn() => $this->methods->changePassword($ctx->userId(), $hash));
     }
 
     public function removePassword(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
-        $this->methods->removePassword($ctx->userId());
-        return $this->completeMethodMutation($request, $ctx, 'auth_method.disconnected', ['method' => 'password']);
+        return $this->completeMethodMutation($request, $ctx, 'auth_method.disconnected', ['method' => 'password'],
+            fn() => $this->methods->removePassword($ctx->userId()));
     }
 
     public function removeGoogle(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request); $this->recentAuth->requireRecentInteractiveSession($ctx);
-        $this->methods->removeExternalProvider($ctx->userId(), 'google');
-        return $this->completeMethodMutation($request, $ctx, 'auth_method.disconnected', ['provider' => 'google']);
+        return $this->completeMethodMutation($request, $ctx, 'auth_method.disconnected', ['provider' => 'google'],
+            fn() => $this->methods->removeExternalProvider($ctx->userId(), 'google'));
     }
 
     /** @param array<string,string> $metadata */
-    private function completeMethodMutation(Request $request, \App\Auth\AuthContext $ctx, string $event, array $metadata): Response
+    private function completeMethodMutation(Request $request, AuthContext $ctx, string $event, array $metadata, callable $mutation): Response
     {
-        if ($ctx->sessionId !== null) {
+        return (new SessionTransaction($this->pdo))->withRecentAuth($ctx, $this->recentAuth, function () use ($request, $ctx, $event, $metadata, $mutation): Response {
+            $mutation();
             $revoke = $this->pdo->prepare('UPDATE user_sessions SET revoked_at = UTC_TIMESTAMP() WHERE user_id = :user_id AND session_id <> :session_id AND revoked_at IS NULL');
             $revoke->execute([':user_id' => $ctx->userId(), ':session_id' => $ctx->sessionId]);
-        }
-        $this->audit->record(
-            $request,
-            $ctx->userId(),
-            $ctx->authType,
-            $event,
-            'user',
-            (string) $ctx->userId(),
-            $metadata
-        );
-        return Response::json(['methods' => array_map(static fn(\App\Auth\AuthMethod $method): array => $method->toApi(), $this->methods->listForUser($ctx->userId()))]);
+            $this->audit->record(
+                $request,
+                $ctx->userId(),
+                $ctx->authType,
+                $event,
+                'user',
+                (string) $ctx->userId(),
+                $metadata
+            );
+            return Response::json(['methods' => array_map(static fn(\App\Auth\AuthMethod $method): array => $method->toApi(), $this->methods->listForUser($ctx->userId()))]);
+        });
     }
 
     private function hasPasswordCredential(int $userId): bool { return $this->methods->hasPassword($userId); }
@@ -414,17 +418,7 @@ final class ProfileController
             throw new HttpException(403, 'FORBIDDEN', 'Email can only be changed for password users');
         }
 
-        $session = $this->pdo->prepare(
-            'SELECT last_authenticated_at AS session_last_authenticated_at, created_at AS session_created_at
-             FROM user_sessions WHERE session_id = :session_id AND user_id = :user_id
-               AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP() FOR UPDATE'
-        );
-        $session->execute([':session_id' => $auth->sessionId, ':user_id' => $userId]);
-        $sessionState = $session->fetch();
-        if ($sessionState === false) {
-            throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
-        }
-        $this->recentAuth->requireRecentInteractiveSession(new AuthContext($sessionState + $auth->user, $auth->authType, $auth->sessionId));
+        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, static fn() => null);
         return (string) $email;
     }
 

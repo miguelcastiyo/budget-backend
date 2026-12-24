@@ -98,6 +98,8 @@ CREATE TABLE user_sessions (
   user_agent VARCHAR(255) NULL,
   last_seen_at DATETIME NULL,
   last_authenticated_at DATETIME NULL,
+  recent_auth_token_hash CHAR(64) NULL,
+  recent_auth_expires_at DATETIME NULL,
   expires_at DATETIME NOT NULL,
   revoked_at DATETIME NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -110,6 +112,18 @@ CREATE TABLE user_sessions (
   KEY idx_user_sessions_device (user_id, device_id, revoked_at),
   CONSTRAINT fk_user_sessions_user
     FOREIGN KEY (user_id) REFERENCES users (id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE google_session_challenges (
+  challenge_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  nonce_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+  session_id VARCHAR(64) NULL,
+  expires_at DATETIME NOT NULL,
+  consumed_at DATETIME NULL,
+  PRIMARY KEY (challenge_id),
+  KEY idx_google_session_challenges_expiry (expires_at),
+  CONSTRAINT fk_google_session_challenges_session
+    FOREIGN KEY (session_id) REFERENCES user_sessions (session_id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE user_financial_vaults (

@@ -27,6 +27,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 }
 
 require __DIR__ . '/../src/bootstrap.php';
+require __DIR__ . '/support/SessionFixture.php';
 $pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]);
 $suffix = bin2hex(random_bytes(6));
 $email = 'phase2-vault-' . $suffix . '@example.test';
@@ -44,8 +45,9 @@ function expectFailure(callable $callback, int $status, string $code): void {
 try {
     $config = Config::load(dirname(__DIR__));
     $request = new Request('POST', '/api/v1/me/vault', '', [], [], [], [], ['User-Agent' => 'phase2-vault-test']);
-    $currentDevice = 'dev-phase7-current-' . $suffix;
-    $auth = new AuthContext(['id' => $userId, 'role' => 'member', 'session_created_at' => gmdate('Y-m-d H:i:s')], 'session', 'phase2-session-' . $suffix, null, $currentDevice);
+    $currentDevice = 'dev_phase7_current_' . $suffix;
+    [$auth, $deviceHeaders] = issueSessionFixture($pdo, $config, $userId, $currentDevice);
+    $currentSession = $auth->sessionId;
     $service = new VaultService($pdo, new VaultRepository($pdo), new FinancialPrivacyStateService($pdo), new RecentAuthGuard($config), new AuditLogger($pdo));
     $payload = [
         'crypto_profile_version' => 1,
@@ -79,14 +81,10 @@ try {
     expectFailure(fn() => $service->initialize($auth, $payload), 409, 'VAULT_ALREADY_INITIALIZED');
     if ($service->metadata($userId)['recovery'] !== $afterRecovery['recovery']) throw new RuntimeException('old initialization retry replaced rotated recovery material');
     expectFailure(fn() => $service->replacePassphrase(new AuthContext(['id' => $userId], 'system'), ['passphrase_wrap' => $rotatedPassphrase['passphrase_wrap']]), 403, 'RECENT_AUTH_REQUIRED');
-    $currentSession = (string) $auth->sessionId;
-    $currentSecret = 'device-current-secret';
-    $pdo->prepare("INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, user_agent, created_at, expires_at) VALUES (:session_id, :user_id, :device_id, :secret_hash, :csrf_hash, 'web', 'Mozilla/5.0 Safari/Phase7', UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 HOUR))")->execute([':session_id' => $currentSession, ':user_id' => $userId, ':device_id' => $currentDevice, ':secret_hash' => hash('sha256', $currentSecret), ':csrf_hash' => hash('sha256', 'device-csrf')]);
     $otherSession = 'phase7-device-' . $suffix;
     $otherDevice = 'dev-phase7-other-' . $suffix;
     $pdo->prepare("INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, user_agent, created_at, expires_at) VALUES (:session_id, :user_id, :device_id, :secret_hash, :csrf_hash, 'web', 'Mozilla/5.0 Chrome/Phase7', UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL 1 HOUR))")->execute([':session_id' => $otherSession, ':user_id' => $userId, ':device_id' => $otherDevice, ':secret_hash' => hash('sha256', 'device-secret'), ':csrf_hash' => hash('sha256', 'device-csrf')]);
     $devices = new DeviceController($pdo, new App\Auth\AuthService($pdo, $config), new RecentAuthGuard($config), new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), new AuditLogger($pdo)));
-    $deviceHeaders = ['Authorization' => 'Session ' . $currentSession . '.' . $currentSecret, 'User-Agent' => 'phase7-device-test'];
     $deviceList = json_decode($devices->list(new Request('GET', '/me/devices', '', [], [], [], [], $deviceHeaders))->body, true);
     if (!is_array($deviceList) || count($deviceList['items'] ?? []) < 1) throw new RuntimeException('device listing is incorrect');
     $revoked = json_decode($devices->revoke(new Request('DELETE', '/me/devices/' . $otherDevice, '', [], [], [], [], $deviceHeaders), ['device_id' => $otherDevice])->body, true);

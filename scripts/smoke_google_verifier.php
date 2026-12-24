@@ -91,6 +91,9 @@ $expected = [
     'subject' => 'google-sub-123',
     'name' => 'Budget User',
     'picture' => 'https://example.com/avatar.png',
+    'nonce' => null,
+    'auth_time' => null,
+    'issued_at' => $payload['iat'],
 ];
 
 if ($identity !== $expected) {

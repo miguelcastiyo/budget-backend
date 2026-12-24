@@ -20,6 +20,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 require __DIR__ . '/../src/bootstrap.php';
 
 use App\Auth\AuthService;
+use App\Auth\SessionIssuer;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
@@ -92,6 +93,10 @@ try {
     check(is_array($renewal) && $renewal['token'] === $token, 'cookie session renewal was not reported');
     near($renewal['max_age'], $week, 'renewed cookie Max-Age does not match the new expiry');
     check($auth->takeCookieRenewal() === null, 'cookie renewal was reported twice');
+
+    putenv('SESSION_MAX_AGE_DAYS=1');
+    $issued = (new SessionIssuer($pdo, Config::load(dirname(__DIR__))))->create($userId, 'native', headerGet($token));
+    near(expiresInSeconds($pdo, $issued['token']), $day, 'initial lifetime exceeded the absolute session cap');
 
     // 2. Within the last-seen interval nothing is written and no cookie is renewed.
     $auth = authService($pdo);

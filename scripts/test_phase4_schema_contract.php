@@ -13,7 +13,7 @@ $required = [
     'users', 'invitations', 'user_sessions', 'user_financial_vaults',
     'auth_identities', 'password_credentials',
     'vault_quick_unlock_credentials', 'webauthn_challenges', 'vault_unlock_grace_keys',
-    'passkey_credentials', 'passkey_challenges',
+    'passkey_credentials', 'passkey_challenges', 'google_session_challenges',
     'encrypted_record_sync_state', 'encrypted_record_batches', 'encrypted_financial_records',
     'email_change_requests',
     'password_reset_requests', 'audit_logs',

@@ -52,7 +52,11 @@ have been removed. All endpoints are served under `/api/v1`.
   last-seen interval (`SESSION_LAST_SEEN_UPDATE_INTERVAL_SECONDS`) extends the
   session to `SESSION_TTL_HOURS` from now, capped at `SESSION_MAX_AGE_DAYS`
   after sign-in (default 90; `0` restores fixed expiry). Cookie sessions get the
-  `sid` cookie re-sent with the new `Max-Age` on that response.
+  `sid` cookie re-sent with the new `Max-Age` on that response. The maximum
+  age also caps initial issuance when positive.
+- Sensitive operations require separate recent-authentication proof. Browser
+  sign-in uses an explicit allowed origin. See [API auth contracts](api_v1.md#recent-authentication)
+  and [session hardening rollout](docs/operations.md#session-hardening-rollout).
 
 ## Invite acceptance UX requirement
 - Invite links must open an invite-acceptance experience, not a plain sign-in screen.
@@ -282,8 +286,8 @@ Multi-method mutation remains intentionally disabled until the next phase.
 - Backend server errors use structured JSON logs and can send optional webhook alerts when `ERROR_ALERT_WEBHOOK_URL` is configured.
 - In local development with `MAIL_TRANSPORT=log`, check `storage/mail.log` for invite tokens and verification codes.
 - Google sign-in/accept stores Google `picture` claim into `users.avatar_url` when available, and returns `avatar_url` on auth + `/me` responses.
-- Auth and profile responses include `user_preferences` with `appearance.theme` (`light`, `dark`, or `system`) and `appearance.accent` (`sage`, `ocean`, `teal`, `plum`, or `ink`, defaulting to `sage`).
-- The frontend saves theme and accent changes to the account through `PATCH /me/preferences`.
+- Auth and profile responses include `user_preferences` with `appearance.theme` (light, dark or system) and `appearance.accent` (color theme, default `sage`).
+- The frontend saves display mode and color theme changes to the account through `PATCH /me/preferences`.
 - API/model changes must update `openapi.yaml` in the same change set; `api_v1.md` is secondary human-readable backend context.
 - Contract/spec docs live in `openapi.yaml` (source of truth) and `api_v1.md`.
 - Production deployment and rollback steps live in [Backend operations](docs/operations.md).

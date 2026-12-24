@@ -28,20 +28,28 @@ final class SessionIssuer
     ) {
     }
 
-    /** @return array{session_id:string,expires_at:string,token:string,csrf_token:string} */
-    public function create(int $userId, string $clientType, Request $request): array
+    /** @return array{session_id:string,expires_at:string,token:string,csrf_token:string,recent_auth:array{token:string,deadline:int}|null} */
+    public function create(int $userId, string $clientType, Request $request, ?int $authenticatedAt = null, bool $interactive = true): array
     {
         $sessionId = Str::randomId('ses');
         $secret = Str::randomHex(20);
         $sessionToken = $sessionId . '.' . $secret;
         $sessionSecretHash = Str::hashSha256($secret);
-        $csrfToken = Str::randomHex(20);
+        $csrfToken = self::csrfToken($sessionId, $secret);
         $csrfTokenHash = Str::hashSha256($csrfToken);
         $ttlHours = $this->config->getInt('SESSION_TTL_HOURS', 168);
-        $expiresAt = gmdate('Y-m-d H:i:s', time() + ($ttlHours * 3600));
+        $now = time();
+        $maxAge = $this->config->getInt('SESSION_MAX_AGE_DAYS', 90);
+        $ttl = $ttlHours * 3600;
+        $expiresAt = gmdate('Y-m-d H:i:s', $now + ($maxAge > 0 ? min($ttl, $maxAge * 86400) : $ttl));
+        $authenticatedAt = $interactive ? ($authenticatedAt ?? $now) : null;
+        $lastAuthenticatedAt = $authenticatedAt;
+        if ($lastAuthenticatedAt === null && !$this->config->getBool('SESSION_HARDENING_ENFORCED', true)) {
+            $lastAuthenticatedAt = $now;
+        }
 
         $stmt = $this->pdo->prepare(
-            'INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, ip_address, user_agent, last_seen_at, last_authenticated_at, expires_at) VALUES (:session_id, :user_id, :device_id, :session_secret_hash, :csrf_token_hash, :client_type, :ip_address, :user_agent, UTC_TIMESTAMP(), UTC_TIMESTAMP(), :expires_at)'
+            'INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, ip_address, user_agent, last_seen_at, last_authenticated_at, expires_at) VALUES (:session_id, :user_id, :device_id, :session_secret_hash, :csrf_token_hash, :client_type, :ip_address, :user_agent, UTC_TIMESTAMP(), :authenticated_at, :expires_at)'
         );
 
         $stmt->execute([
@@ -53,19 +61,69 @@ final class SessionIssuer
             ':client_type' => $clientType,
             ':ip_address' => $this->sessionIpAddress($request),
             ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
+            ':authenticated_at' => $lastAuthenticatedAt === null ? null : gmdate('Y-m-d H:i:s', $lastAuthenticatedAt),
             ':expires_at' => $expiresAt,
         ]);
 
-        $lookup = $this->pdo->prepare('SELECT expires_at FROM user_sessions WHERE session_id = :session_id LIMIT 1');
-        $lookup->execute([':session_id' => $sessionId]);
-        $row = $lookup->fetch();
-
         return [
             'session_id' => $sessionId,
-            'expires_at' => (string) ($row['expires_at'] ?? ''),
+            'expires_at' => $expiresAt,
             'token' => $sessionToken,
             'csrf_token' => $csrfToken,
+            'recent_auth' => $authenticatedAt === null ? null : $this->grantRecentAuth($sessionId, $expiresAt, $authenticatedAt),
         ];
+    }
+
+    public function googleChallenges(): GoogleSessionChallenge
+    {
+        return new GoogleSessionChallenge($this->pdo, $this->config);
+    }
+
+    public static function csrfToken(string $sessionId, string $secret): string
+    {
+        return hash_hmac('sha256', 'budget/session-csrf/v1/' . $sessionId, $secret);
+    }
+
+    public function requireWebOrigin(Request $request, string $clientType): void
+    {
+        if ($clientType !== 'web' || !$this->config->getBool('SESSION_HARDENING_ENFORCED', true)) {
+            return;
+        }
+
+        $localOrigins = strtolower((string) $this->config->get('APP_ENV', 'local')) === 'local'
+            ? 'http://localhost:3000,http://127.0.0.1:3000'
+            : '';
+        $allowed = array_map('trim', explode(',', (string) $this->config->get('SESSION_WEB_ALLOWED_ORIGINS', $localOrigins)));
+        $origin = $request->header('Origin');
+        $mediaType = strtolower(trim(explode(';', $request->header('Content-Type') ?? '', 2)[0]));
+        if ($origin === null || $origin === '' || $origin === 'null' || !in_array($origin, $allowed, true)
+            || $mediaType !== 'application/json') {
+            throw new HttpException(403, 'FORBIDDEN', 'A trusted browser origin and JSON content type are required');
+        }
+    }
+
+    public function grantRecentAuth(string $sessionId, string $expiry, int $authenticatedAt): ?array
+    {
+        $deadline = min(
+            (int) strtotime($expiry . ' UTC'),
+            $authenticatedAt + max(1, $this->config->getInt('RECENT_AUTH_WINDOW_SECONDS', 900))
+        );
+        if ($deadline <= time()) {
+            return null;
+        }
+
+        $token = Str::randomHex(32);
+        $stmt = $this->pdo->prepare(
+            'UPDATE user_sessions SET recent_auth_token_hash = :hash, recent_auth_expires_at = :deadline,
+             last_authenticated_at = :authenticated_at WHERE session_id = :session_id'
+        );
+        $stmt->execute([
+            ':hash' => Str::hashSha256($token),
+            ':deadline' => gmdate('Y-m-d H:i:s', $deadline),
+            ':authenticated_at' => gmdate('Y-m-d H:i:s', $authenticatedAt),
+            ':session_id' => $sessionId,
+        ]);
+        return ['token' => $token, 'deadline' => $deadline];
     }
 
     public function respond(int $userId, array $session, string $clientType, int $statusCode = 200): Response
@@ -97,17 +155,35 @@ final class SessionIssuer
             ],
         ];
 
-        $response = Response::json($body, $statusCode);
-
+        $proof = $session['recent_auth'] ?? null;
         if ($clientType === 'native') {
             $body['session']['session_token'] = $session['token'];
-            return Response::json($body, $statusCode);
+            if ($proof !== null) {
+                $body['session']['recent_auth_token'] = $proof['token'];
+            }
+            return Response::json($body, $statusCode)->withHeader('Cache-Control', 'no-store');
         }
 
-        return $response->withHeader(
-            'Set-Cookie',
-            $this->sessionCookieHeader($session['token'], $this->config->getInt('SESSION_TTL_HOURS', 168) * 3600)
-        );
+        return Response::json($body, $statusCode)
+            ->withHeader('Cache-Control', 'no-store')
+            ->withCookie($this->sessionCookieHeader($session['token'], max(0, (int) strtotime($session['expires_at'] . ' UTC') - time())))
+            ->withCookie($this->recentAuthCookie($proof));
+    }
+
+    public function respondReauthenticated(?array $proof, string $source): Response
+    {
+        $body = ['status' => 'reauthenticated'];
+        if ($source === 'header' && $proof !== null) {
+            $body['recent_auth_token'] = $proof['token'];
+        }
+        $response = Response::json($body)->withHeader('Cache-Control', 'no-store');
+        return $source === 'cookie' ? $response->withCookie($this->recentAuthCookie($proof)) : $response;
+    }
+
+    public function recentAuthCookie(?array $proof): string
+    {
+        return sprintf('sid_recent=%s; %s; Max-Age=%d', $proof['token'] ?? '', $this->sessionCookieAttributes(),
+            $proof === null ? 0 : max(0, $proof['deadline'] - time()));
     }
 
     /** Set-Cookie value for the web session cookie; also used to re-send it when a session is extended. */

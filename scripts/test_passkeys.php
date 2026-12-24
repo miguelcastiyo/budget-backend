@@ -40,6 +40,7 @@ use App\Security\AuditLogger;
 use App\Security\WebAuthnRelyingParty;
 
 putenv('WEBAUTHN_RP_ID=localhost');
+putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('WEBAUTHN_CHALLENGE_TTL_SECONDS=60');
 putenv('PASSKEY_SIGNIN_CHALLENGE_TTL_SECONDS=300');
@@ -70,24 +71,24 @@ function createUser(PDO $pdo, string $label, bool $withPassword = true): array
 }
 function request(string $path, array $payload = [], array $cookies = [], array $headers = []): Request
 {
-    return new Request('POST', '/api/v1' . $path, (string) json_encode($payload), [], $cookies, [], [], $headers + ['User-Agent' => 'passkey-test']);
+    return new Request('POST', '/api/v1' . $path, (string) json_encode($payload), [], $cookies, [], [], $headers + ['User-Agent' => 'passkey-test', 'Origin' => 'http://localhost:3000', 'Content-Type' => 'application/json']);
 }
 /** Signs in through SessionIssuer and returns [AuthContext, Request factory with cookie + CSRF]. */
 function signedIn(PDO $pdo, Config $config, int $userId): array
 {
     $issued = (new SessionIssuer($pdo, $config))->create($userId, 'web', request('/auth/sessions/password'));
-    $cookies = ['sid' => $issued['token']];
+    $cookies = ['sid' => $issued['token'], 'sid_recent' => $issued['recent_auth']['token']];
     $headers = ['X-CSRF-Token' => $issued['csrf_token']];
     $ctx = (new AuthService($pdo, $config))->requireAuth(request('/me', [], $cookies, $headers));
     return [$ctx, $issued, fn(string $path, array $payload = []) => request($path, $payload, $cookies, $headers)];
 }
 function refreshCtx(PDO $pdo, Config $config, array $issued): AuthContext
 {
-    return (new AuthService($pdo, $config))->requireAuth(request('/me', [], ['sid' => $issued['token']], ['X-CSRF-Token' => $issued['csrf_token']]));
+    return (new AuthService($pdo, $config))->requireAuth(request('/me', [], ['sid' => $issued['token'], 'sid_recent' => $issued['recent_auth']['token']], ['X-CSRF-Token' => $issued['csrf_token']]));
 }
 function backdateAuth(PDO $pdo, string $sessionId): void
 {
-    $pdo->prepare("UPDATE user_sessions SET last_authenticated_at = '2000-01-01 00:00:00' WHERE session_id = :id")->execute([':id' => $sessionId]);
+    $pdo->prepare("UPDATE user_sessions SET recent_auth_expires_at = '2000-01-01 00:00:00' WHERE session_id = :id")->execute([':id' => $sessionId]);
 }
 function body(App\Http\Response $response): array { return json_decode($response->body, true, 512, JSON_THROW_ON_ERROR); }
 
@@ -104,7 +105,7 @@ try {
     fails(fn() => $service->registrationOptions(new AuthContext(['id' => $alice['id'], 'role' => 'member'], 'system')), 403, 'SESSION_REQUIRED', 'non-session registration');
     backdateAuth($pdo, $aliceCtx->sessionId);
     fails(fn() => $service->registrationOptions(refreshCtx($pdo, $config, $aliceIssued)), 403, 'RECENT_AUTH_REQUIRED', 'stale-session registration');
-    $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = UTC_TIMESTAMP() WHERE session_id = :id')->execute([':id' => $aliceCtx->sessionId]);
+    $pdo->prepare('UPDATE user_sessions SET recent_auth_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE) WHERE session_id = :id')->execute([':id' => $aliceCtx->sessionId]);
     $aliceCtx = refreshCtx($pdo, $config, $aliceIssued);
 
     // 2. Registration options: discoverable, user-verifying, no attestation, any authenticator, named by email.
@@ -151,7 +152,7 @@ try {
     $response = $service->signIn($anon, ['challenge_id' => $signInOptions['challenge_id'], 'credential' => $phone->assert($signInOptions)]);
     $signedIn = body($response);
     check($response->status === 200 && $signedIn['user']['id'] === (string) $alice['id'], 'passkey sign-in did not sign Alice in');
-    check(str_starts_with($response->headers['Set-Cookie'] ?? '', 'sid=') && !isset($signedIn['session']['session_token']), 'web sign-in did not set the session cookie');
+    check(str_starts_with($response->headers['Set-Cookie'][0] ?? '', 'sid=') && !isset($signedIn['session']['session_token']), 'web sign-in did not set the session cookie');
     $row = $pdo->prepare('SELECT signature_counter, last_used_at FROM passkey_credentials WHERE passkey_id = :id');
     $row->execute([':id' => $created['passkey_id']]);
     $state = $row->fetch();
@@ -205,15 +206,18 @@ try {
     backdateAuth($pdo, $aliceCtx->sessionId);
     $reauthed = $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $reauthOptions['challenge_id'], 'credential' => $phone->assert($reauthOptions)]));
     check($reauthed->status === 200 && body($reauthed)['status'] === 'reauthenticated', 'passkey reauthentication failed');
+    preg_match('/^sid_recent=([^;]+)/', $reauthed->headers['Set-Cookie'][0], $proof);
+    $aliceIssued['recent_auth']['token'] = $proof[1];
+
     $fresh = $pdo->prepare('SELECT last_authenticated_at FROM user_sessions WHERE session_id = :id');
     $fresh->execute([':id' => $aliceCtx->sessionId]);
     check(strtotime((string) $fresh->fetchColumn() . ' UTC') >= time() - 5, 'reauthentication did not refresh last_authenticated_at');
     $aliceCtx = refreshCtx($pdo, $config, $aliceIssued);
-    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $reauthOptions['challenge_id'], 'credential' => $phone->assert($reauthOptions)])), 401, 'UNAUTHENTICATED', 'replayed reauth challenge');
+    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $reauthOptions['challenge_id'], 'credential' => $phone->assert($reauthOptions)])), 401, 'REAUTH_VERIFICATION_FAILED', 'replayed reauth challenge');
     $signInChallenge = $service->signInOptions();
-    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $signInChallenge['challenge_id'], 'credential' => $phone->assert($signInChallenge)])), 401, 'UNAUTHENTICATED', 'sign-in challenge used for reauth');
+    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $signInChallenge['challenge_id'], 'credential' => $phone->assert($signInChallenge)])), 401, 'REAUTH_VERIFICATION_FAILED', 'sign-in challenge used for reauth');
     $otherSession = $service->reauthOptions($aliceOtherCtx);
-    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $otherSession['challenge_id'], 'credential' => $phone->assert($otherSession)])), 401, 'UNAUTHENTICATED', 'reauth challenge from another session');
+    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $otherSession['challenge_id'], 'credential' => $phone->assert($otherSession)])), 401, 'REAUTH_VERIFICATION_FAILED', 'reauth challenge from another session');
 
     $bob = createUser($pdo, 'bob'); $userIds[] = $bob['id'];
     [$bobCtx] = signedIn($pdo, $config, $bob['id']);
@@ -223,7 +227,7 @@ try {
     check($bobOptions['user']['id'] !== $options['user']['id'], 'two users share a user handle');
     $bobPasskey = $service->registrationComplete($bobCtx, $anon, ['challenge_id' => $bobOptions['challenge_id'], 'credential' => $bobKey->register($bobOptions)]);
     $crossUser = $service->reauthOptions($aliceCtx);
-    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $crossUser['challenge_id'], 'credential' => $bobKey->assert($crossUser)])), 401, 'UNAUTHENTICATED', 'reauth with another user\'s passkey');
+    fails(fn() => $sessions->reauthenticate($aliceRequest('/auth/sessions/reauth', ['method' => 'passkey', 'challenge_id' => $crossUser['challenge_id'], 'credential' => $bobKey->assert($crossUser)])), 401, 'REAUTH_VERIFICATION_FAILED', 'reauth with another user\'s passkey');
     $bobSignIn = $service->signInOptions();
     check(body($service->signIn($anon, ['challenge_id' => $bobSignIn['challenge_id'], 'credential' => $bobKey->assert($bobSignIn)]))['user']['id'] === (string) $bob['id'], 'each passkey signs in its own user');
 
@@ -231,7 +235,7 @@ try {
     fails(fn() => $service->delete($aliceCtx, $anon, $bobPasskey['passkey_id']), 404, 'PASSKEY_NOT_FOUND', 'deleting another user\'s passkey');
     backdateAuth($pdo, $aliceCtx->sessionId);
     fails(fn() => $service->delete(refreshCtx($pdo, $config, $aliceIssued), $anon, $created['passkey_id']), 403, 'RECENT_AUTH_REQUIRED', 'stale-session delete');
-    $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = UTC_TIMESTAMP() WHERE session_id = :id')->execute([':id' => $aliceCtx->sessionId]);
+    $pdo->prepare('UPDATE user_sessions SET recent_auth_expires_at = DATE_ADD(UTC_TIMESTAMP(), INTERVAL 15 MINUTE) WHERE session_id = :id')->execute([':id' => $aliceCtx->sessionId]);
     $aliceCtx = refreshCtx($pdo, $config, $aliceIssued);
     $service->delete($aliceCtx, $aliceRequest('/me/passkeys'), $created['passkey_id']);
     fails(fn() => $service->delete($aliceCtx, $anon, $created['passkey_id']), 404, 'PASSKEY_NOT_FOUND', 'deleting twice');

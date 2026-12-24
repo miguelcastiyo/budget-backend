@@ -79,6 +79,31 @@ DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
 The script creates accounts and records and does not remove them. Never point
 it at application data.
 
+### Session hardening checks
+
+The required backend CI job runs the session, passkey, Google, retention, and
+unlock-grace regressions on MySQL. The privacy parity workflow also exercises
+them on MariaDB. The HTTP test enables strict enforcement, uses the configured
+local browser origin, and keeps both session cookies. To validate an upgrade,
+apply the session migration to a disposable database initialized from the
+previous schema before starting the backend.
+
+For local proxy acceptance, start PHP against a disposable parity database,
+allow `http://127.0.0.1:3100` in `SESSION_WEB_ALLOWED_ORIGINS`, then run the
+focused Playwright spec from the frontend with the parity database variables
+exported.
+
+```bash
+BUDGET_SESSION_BROWSER_E2E=1 BACKEND_ORIGIN=http://127.0.0.1:18080 \
+  npx playwright test --project=chromium tests/e2e/session-hardening.spec.ts
+```
+
+For staging acceptance, use an isolated Google OAuth client and a browser
+routed through the Next.js proxy. Check that both cookies reach the browser,
+an expired proof prompts for confirmation without discarding the pending
+action, two tabs can recover the same CSRF token, and Google-only sign-in
+still works when signed recent Google evidence is absent.
+
 ## Browser commands
 
 Run from `budget-frontend/` with the parity database and local backend

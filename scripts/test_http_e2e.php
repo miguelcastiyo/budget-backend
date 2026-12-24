@@ -29,6 +29,8 @@ putenv('RATE_LIMIT_STORAGE_PATH=' . $tmp . '/rate-limit');
 putenv('APP_ENV=local');
 putenv('APP_DEBUG=true');
 putenv('SESSION_COOKIE_SECURE=false');
+putenv('SESSION_HARDENING_ENFORCED=1');
+putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('ERROR_ALERT_WEBHOOK_URL=');
 putenv('MAIL_TRANSPORT=log');
 putenv('MAIL_LOG_PATH=' . $tmp . '/mail.log');
@@ -45,13 +47,17 @@ if (!is_resource($process)) throw new RuntimeException('Could not start HTTP ser
 fclose($pipes[0]);
 
 function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
-function request(string $method, string $path, ?array $body = null, string $cookie = '', string $csrf = ''): array {
-    return rawRequest($method, '/api/v1' . $path, $body, $cookie, $csrf);
+function request(string $method, string $path, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true): array {
+    return rawRequest($method, '/api/v1' . $path, $body, $cookie, $csrf, $includeRecent);
 }
-function rawRequest(string $method, string $fullPath, ?array $body = null, string $cookie = '', string $csrf = ''): array {
+function rawRequest(string $method, string $fullPath, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true): array {
     global $address;
-    $headers = ['Content-Type: application/json'];
-    if ($cookie !== '') $headers[] = 'Cookie: ' . $cookie;
+    static $recentCookies = [];
+    $headers = ['Content-Type: application/json', 'Origin: http://localhost:3000'];
+    if ($cookie !== '') {
+        $recent = $includeRecent ? ($recentCookies[$cookie] ?? '') : '';
+        $headers[] = 'Cookie: ' . $cookie . ($recent === '' ? '' : '; ' . $recent);
+    }
     if ($csrf !== '') $headers[] = 'X-CSRF-Token: ' . $csrf;
     $ch = curl_init('http://' . $address . $fullPath);
     curl_setopt_array($ch, [CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $headers, CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_TIMEOUT => 10]);
@@ -60,12 +66,15 @@ function rawRequest(string $method, string $fullPath, ?array $body = null, strin
     if ($response === false) throw new RuntimeException('HTTP request failed: ' . curl_error($ch));
     $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
     $headerSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-    curl_close($ch);
     $headersText = substr($response, 0, $headerSize);
     $bodyText = substr($response, $headerSize);
     $json = $bodyText === '' ? [] : json_decode($bodyText, true, 512, JSON_THROW_ON_ERROR);
     preg_match('/^Set-Cookie:\s*(sid=[^;]+)/mi', $headersText, $matches);
-    return [$status, $json, $matches[1] ?? '', $headersText];
+    $newCookie = $matches[1] ?? '';
+    if (preg_match('/^Set-Cookie:\s*(sid_recent=[^;]*);/mi', $headersText, $recentMatch) === 1) {
+        $recentCookies[$newCookie !== '' ? $newCookie : $cookie] = $recentMatch[1];
+    }
+    return [$status, $json, $newCookie, $headersText];
 }
 function expectStatus(array $response, int $status, string $context): void {
     check($response[0] === $status, $context . ': expected HTTP ' . $status . ', got ' . $response[0] . ' ' . json_encode($response[1]));
@@ -330,13 +339,17 @@ try {
     $refreshed = request('GET', '/auth/sessions/current', null, $inviteeCookie);
     expectStatus($refreshed, 200, 'CSRF refresh');
     $newCsrf = $refreshed[1]['csrf_token'] ?? '';
-    check($newCsrf !== '' && $newCsrf !== $inviteeCsrf, 'CSRF token was not rotated');
-    expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $inviteeCsrf), 403, 'stale CSRF after refresh');
+    check($newCsrf === $inviteeCsrf, 'CSRF token changed across reads');
+    check(preg_match('/^Cache-Control:\s*no-store/mi', $refreshed[3]) === 1, 'CSRF response is cacheable');
     expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => 'wrong-password'], $inviteeCookie, $newCsrf), 401, 'reauth wrong password');
     expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'google', 'google_id_token' => 'x'], $inviteeCookie, $newCsrf), 422, 'reauth method not on account');
     $reauth = request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $newCsrf);
     expectStatus($reauth, 200, 'reauth');
     check(($reauth[1]['status'] ?? '') === 'reauthenticated', 'unexpected reauth body');
+    expectStatus(request('GET', '/me', null, $inviteeCookie, '', false), 200, 'ordinary access without recent proof');
+    $missingProof = request('POST', '/me/passkeys/registration/options', [], $inviteeCookie, $newCsrf, false);
+    expectStatus($missingProof, 403, 'sensitive access requires separate recent proof');
+    check(($missingProof[1]['error']['code'] ?? '') === 'RECENT_AUTH_REQUIRED', 'missing recent proof error code');
     // Regression: reauth in the same second as the previous one must not report an invalid session.
     for ($i = 1; $i <= 5; $i++) {
         expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $inviteePassword], $inviteeCookie, $newCsrf), 200, "back-to-back reauth #{$i}");
@@ -478,7 +491,7 @@ try {
     $resetCookie = $resetLogin[2];
     $resetCsrf = $resetLogin[1]['session']['csrf_token'];
     $resetSessionId = $resetLogin[1]['session']['session_id'];
-    $ageAuth = $pdo->prepare('UPDATE user_sessions SET last_authenticated_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR) WHERE session_id = ?');
+    $ageAuth = $pdo->prepare('UPDATE user_sessions SET recent_auth_expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 2 HOUR) WHERE session_id = ?');
     $newEmail = 'updated-' . $suffix . '@example.test';
     $emailChange = ['new_email' => $newEmail];
     $ageAuth->execute([$resetSessionId]);
@@ -515,6 +528,11 @@ try {
     ], $resetCookie, $resetCsrf), 404, 'other pending email change code');
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $oldEmailReset, 'password' => $rejectedPassword]), 422, 'old email password reset link after the address changes');
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]), 200, 'sign-in with the new email');
+    $otherAccountSession = request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]);
+    expectStatus($otherAccountSession, 200, 'second live session before password change');
+    expectStatus(request('PATCH', '/me/auth-methods/password', ['password' => 'account-changed-password'], $resetCookie, $resetCsrf), 200, 'change account password');
+    expectStatus(request('GET', '/me', null, $resetCookie), 200, 'current session after password change');
+    expectStatus(request('GET', '/me', null, $otherAccountSession[2]), 401, 'other session revoked by password change');
     echo "HTTP email change security passed\n";
 
     // 7. Rate limiting tells the client how long to wait.

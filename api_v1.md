@@ -113,9 +113,38 @@ Retry a batch with the same `idempotency_key` and the original payload, includin
 - Both map to the same `user_sessions` table (single session domain model).
 - API testing: sign in normally and use the resulting session cookie or `Authorization: Session <session_token>` header.
 
+### Recent authentication
+
+Normal login establishes a Budget session. Sensitive operations also require
+short-lived proof for that same session. Password and passkey sign-in issue
+proof immediately. The browser sends the HttpOnly `sid_recent` cookie
+automatically. Native clients keep `session.recent_auth_token` from sign-in
+or the top-level `recent_auth_token` from reauthentication in secure storage
+and send it as `X-Recent-Auth-Token` alongside the session token.
+A successful `POST /auth/sessions/reauth` replaces the previous proof without
+changing the session ID or device association. A session with insufficient
+proof returns `403 RECENT_AUTH_REQUIRED` for guarded operations.
+
+Use `POST /auth/sessions/google/options` before Google sign-in or invitation
+acceptance to obtain a five-minute `challenge_id`, `nonce`, and `expires_at`.
+For Google reauthentication, obtain the challenge from the authenticated
+`POST /auth/sessions/reauth/google/options` endpoint instead. Pass the nonce and
+request `auth_time` in Google Identity Services, then submit the challenge ID
+with the Google ID token. Google sign-in with valid identity and missing or
+older authentication evidence still establishes an ordinary session.
+Google confirmation with insufficient evidence returns `403 GOOGLE_REAUTH_REQUIRED`.
+An invalid reauthentication credential returns `401 REAUTH_VERIFICATION_FAILED`.
+Clients should keep the underlying session for that credential error and
+keep the pending action available while the user retries.
+
+Browser requests that issue a session must use JSON and an Origin from
+`SESSION_WEB_ALLOWED_ORIGINS`. Native sign-in returns credentials in JSON.
+Responses with authentication credentials or challenges use
+`Cache-Control: no-store`.
+
 ### CSRF
 - Cookie sessions require `X-CSRF-Token` on non-GET requests.
-- CSRF token is returned as `session.csrf_token` on session creation/sign-in responses.
+- The stable CSRF token is returned as `session.csrf_token` on sign-in and as `csrf_token` by `GET /auth/sessions/current`. Retrieve it again after reload when it is missing. Multiple tabs can use the same token.
 - Missing/invalid CSRF token for cookie-session writes returns `403 FORBIDDEN`.
 - CSRF is not required for `Authorization: Session <session_token>` requests; cookie-session writes require `X-CSRF-Token`.
 
@@ -467,8 +496,8 @@ Notes:
 - Preferences are stored at the account level on the `users` record.
 - Unknown or invalid preference keys are rejected by the backend.
 - Currently supported:
-  - `appearance.theme`: `light | dark | system`
-  - `appearance.accent`: `sage | ocean | teal | plum | ink` (default: `sage`)
+  - `appearance.theme`: light, dark or system display mode (`light | dark | system`)
+  - `appearance.accent`: color theme, `sage | ocean | teal | plum | ink` (default `sage`)
   - `onboarding.dismissed`: `true | false`
 
 ### 4.4 Update User Preferences
@@ -498,7 +527,7 @@ Response `200`:
 
 Notes:
 - Updates are merged server-side into the existing preference document.
-- The current frontend uses this endpoint to persist dark mode across sessions and devices.
+- The frontend uses this endpoint to save the display mode and color theme across sessions and devices.
 
 ### 4.5 Settings Summary
 `GET /me/settings-summary`

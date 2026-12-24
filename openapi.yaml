@@ -358,7 +358,7 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Set when client_type is web
+              description: Browser clients receive separate sid and sid_recent cookie headers for qualifying sign-ins.
           content:
             application/json:
               schema:
@@ -387,7 +387,7 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Set when client_type is web
+              description: Browser clients receive separate sid and sid_recent cookie headers for qualifying sign-ins.
           content:
             application/json:
               schema:
@@ -415,7 +415,7 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Set when client_type is web
+              description: Browser clients receive separate sid and sid_recent cookie headers for qualifying sign-ins.
           content:
             application/json:
               schema:
@@ -471,7 +471,7 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Set when client_type is web
+              description: Browser clients receive separate sid and sid_recent cookie headers for qualifying sign-ins.
           content:
             application/json:
               schema:
@@ -507,7 +507,7 @@ paths:
             Set-Cookie:
               schema:
                 type: string
-              description: Set when client_type is web
+              description: Browser clients receive separate sid and sid_recent cookie headers for qualifying sign-ins.
           content:
             application/json:
               schema:
@@ -525,15 +525,56 @@ paths:
         '422':
           $ref: '#/components/responses/ValidationError'
 
+  /auth/sessions/google/options:
+    post:
+      tags: [Auth]
+      summary: Start a Google sign-in or invitation confirmation challenge
+      security: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                client_type: {type: string, enum: [web, native], default: web}
+      responses:
+        '200':
+          description: Single-use challenge valid for five minutes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GoogleSessionChallenge'}
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+
+  /auth/sessions/reauth/google/options:
+    post:
+      tags: [Auth]
+      summary: Start a Google confirmation challenge bound to the current session
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/XCsrfToken'
+      responses:
+        '200':
+          description: Single-use challenge valid for five minutes
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GoogleSessionChallenge'}
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+
   /auth/sessions/reauth:
     post:
       tags: [Auth]
       summary: Re-verify the account on the current session
       description: >-
-        Verifies the account's password, Google account, or passkey and
-        refreshes the current session's recent-authentication time, which
-        sensitive changes require (RECENT_AUTH_WINDOW_SECONDS, default 900).
-        The session is not rotated and no cookie is set.
+        Issues separate recent-authentication proof for the existing session.
+        The browser receives an HttpOnly sid_recent cookie. Native clients receive
+        recent_auth_token and send it in X-Recent-Auth-Token on sensitive requests.
+        Google confirmation requires a session-bound challenge and recent signed
+        auth_time evidence. An active session with missing or expired proof
+        receives RECENT_AUTH_REQUIRED on sensitive requests.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       requestBody:
         required: true
@@ -547,10 +588,11 @@ paths:
                     method: {type: string, enum: [password]}
                     password: {type: string}
                 - type: object
-                  required: [method, google_id_token]
+                  required: [method, google_id_token, challenge_id]
                   properties:
                     method: {type: string, enum: [google]}
                     google_id_token: {type: string}
+                    challenge_id: {type: string, pattern: '^gsc_[a-f0-9]{20}$'}
                 - type: object
                   description: Challenge from POST /me/passkeys/reauth/options, bound to this session.
                   required: [method, challenge_id, credential]
@@ -568,6 +610,7 @@ paths:
                 required: [status]
                 properties:
                   status: {type: string, enum: [reauthenticated]}
+                  recent_auth_token: {type: string, description: Returned for native clients.}
         '401':
           $ref: '#/components/responses/UnauthorizedError'
         '403':
@@ -578,11 +621,11 @@ paths:
   /auth/sessions/current:
     get:
       tags: [Auth]
-      summary: Refresh the current cookie session CSRF token
-      description: Rotates and returns a CSRF token for an authenticated cookie session. This endpoint is safe to call when the frontend has lost its local CSRF token.
+      summary: Retrieve the current cookie session CSRF token
+      description: Returns the same CSRF token on successive reads of an authenticated cookie session. The response is served with Cache-Control no-store.
       responses:
         '200':
-          description: CSRF token refreshed
+          description: Current session CSRF token
           content:
             application/json:
               schema:
@@ -1709,6 +1752,10 @@ components:
     AcceptInviteGoogleRequest:
       type: object
       properties:
+        challenge_id:
+          type: string
+          pattern: '^gsc_[a-f0-9]{20}$'
+          description: Optional Google session challenge. A matching nonce and recent signed auth_time qualify for recent-authentication proof.
         invite_token:
           type: string
         google_id_token:
@@ -1735,6 +1782,10 @@ components:
     GoogleSignInRequest:
       type: object
       properties:
+        challenge_id:
+          type: string
+          pattern: '^gsc_[a-f0-9]{20}$'
+          description: Optional Google session challenge. A matching nonce and recent signed auth_time qualify for recent-authentication proof.
         google_id_token:
           type: string
         client_type:
@@ -1783,6 +1834,14 @@ components:
           type: string
       required: [status, message]
 
+    GoogleSessionChallenge:
+      type: object
+      required: [challenge_id, nonce, expires_at]
+      properties:
+        challenge_id: {type: string, pattern: '^gsc_[a-f0-9]{20}$'}
+        nonce: {type: string}
+        expires_at: {type: string, format: date-time}
+
     SessionInfo:
       type: object
       properties:
@@ -1797,6 +1856,9 @@ components:
         session_token:
           type: string
           description: Returned only for native clients.
+        recent_auth_token:
+          type: string
+          description: Returned for native clients on qualifying sign-in. Send in X-Recent-Auth-Token for sensitive operations.
       required: [session_id, expires_at, csrf_token]
 
     ThemePreference:
@@ -1805,6 +1867,7 @@ components:
 
     AccentPreference:
       type: string
+      description: "Color theme: the accent colour and the Needs, Wants and Savings colours. Not the light/dark setting, which is theme."
       enum: [sage, ocean, teal, plum, ink]
       default: sage
 

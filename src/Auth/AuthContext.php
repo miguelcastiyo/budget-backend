@@ -12,7 +12,10 @@ final class AuthContext
         public readonly string $authType,
         public readonly ?string $sessionId = null,
         public readonly ?string $sessionSource = null,
-        public readonly ?string $deviceId = null
+        public readonly ?string $deviceId = null,
+        public readonly ?string $secretHash = null,
+        public readonly ?string $recentAuthHash = null,
+        public readonly ?string $csrfToken = null
     ) {
     }
 

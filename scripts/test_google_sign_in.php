@@ -39,6 +39,7 @@ $signingKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' =
 $certificate = openssl_csr_sign(openssl_csr_new(['commonName' => 'budget-google-test'], $signingKey, ['digest_alg' => 'sha256']), null, $signingKey, 1, ['digest_alg' => 'sha256']);
 openssl_x509_export($certificate, $certificatePem);
 file_put_contents($tmp . '/certs.json', json_encode(['fetched_at' => time(), 'expires_at' => time() + 3600, 'certs' => ['test-kid' => $certificatePem]], JSON_UNESCAPED_SLASHES));
+putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('GOOGLE_CLIENT_IDS=test-client-id.apps.googleusercontent.com');
 putenv('GOOGLE_CERTS_CACHE_PATH=' . $tmp . '/certs.json');
 putenv('GOOGLE_CERTS_URL=http://127.0.0.1:9/certs');
@@ -51,17 +52,17 @@ $userIds = [];
 
 function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
 function b64url(string $bytes): string { return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '='); }
-function googleToken(OpenSSLAsymmetricKey $key, string $subject, string $email): string
+function googleToken(OpenSSLAsymmetricKey $key, string $subject, string $email, array $claims = []): string
 {
     $header = b64url(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-kid']));
-    $payload = b64url(json_encode(['iss' => 'https://accounts.google.com', 'aud' => 'test-client-id.apps.googleusercontent.com', 'sub' => $subject, 'email' => $email, 'email_verified' => true, 'iat' => time(), 'exp' => time() + 600]));
+    $payload = b64url(json_encode(['iss' => 'https://accounts.google.com', 'aud' => 'test-client-id.apps.googleusercontent.com', 'sub' => $subject, 'email' => $email, 'email_verified' => true, 'iat' => time(), 'exp' => time() + 600] + $claims));
     openssl_sign($header . '.' . $payload, $signature, $key, OPENSSL_ALGO_SHA256);
     return $header . '.' . $payload . '.' . b64url($signature);
 }
 function signIn(SessionController $controller, string $token, string $inviteToken = ''): App\Http\Response
 {
     $body = ['google_id_token' => $token, 'client_type' => 'web'] + ($inviteToken !== '' ? ['invite_token' => $inviteToken] : []);
-    return $controller->googleSignIn(new Request('POST', '/api/v1/auth/sessions/google', (string) json_encode($body), [], [], [], [], ['User-Agent' => 'google-signin-test']));
+    return $controller->googleSignIn(new Request('POST', '/api/v1/auth/sessions/google', (string) json_encode($body), [], [], [], [], ['User-Agent' => 'google-signin-test', 'Origin' => 'http://localhost:3000', 'Content-Type' => 'application/json']));
 }
 function fails(callable $fn, int $status, string $code, string $context): void
 {
@@ -107,8 +108,37 @@ try {
     $linked = createUser($pdo, $linkedEmail); $userIds[] = $linked;
     $identities->createGoogle($linked, "sub-linked-{$suffix}", $linkedEmail, true);
     $response = signIn($controller, googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail));
-    check($response->status === 200 && str_starts_with($response->headers['Set-Cookie'] ?? '', 'sid='), 'linked Google sign-in failed');
+    check($response->status === 200 && str_starts_with($response->headers['Set-Cookie'][0] ?? '', 'sid='), 'linked Google sign-in failed');
     check(json_decode($response->body, true)['user']['id'] === (string) $linked, 'linked sign-in returned the wrong user');
+
+    check(str_starts_with($response->headers['Set-Cookie'][1] ?? '', 'sid_recent=;'), 'ordinary Google sign-in issued recent proof');
+    preg_match('/^sid=([^;]+)/', $response->headers['Set-Cookie'][0], $sid);
+    $csrf = json_decode($response->body, true)['session']['csrf_token'];
+    $headers = ['X-CSRF-Token' => $csrf];
+    $signedRequest = static fn(string $path, array $body): Request => new Request(
+        'POST', '/api/v1' . $path, json_encode($body, JSON_THROW_ON_ERROR), [], ['sid' => $sid[1]], [], [], $headers
+    );
+    $getChallenge = static function () use ($controller, $signedRequest): array {
+        $options = $controller->googleReauthOptions($signedRequest('/auth/sessions/reauth/google/options', []));
+        check(($options->headers['Cache-Control'] ?? '') === 'no-store', 'Google challenge is cacheable');
+        return json_decode($options->body, true, 512, JSON_THROW_ON_ERROR);
+    };
+    $finish = static fn(array $challenge, array $claims): App\Http\Response => $controller->reauthenticate(
+        $signedRequest('/auth/sessions/reauth', [
+            'method' => 'google',
+            'challenge_id' => $challenge['challenge_id'],
+            'google_id_token' => googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail, $claims),
+        ])
+    );
+    $stale = $getChallenge();
+    fails(fn() => $finish($stale, ['nonce' => $stale['nonce'], 'auth_time' => time() - 3600]), 403, 'GOOGLE_REAUTH_REQUIRED', 'stale provider authentication');
+    $fresh = $getChallenge();
+    $qualified = $finish($fresh, ['nonce' => $fresh['nonce'], 'auth_time' => time() - 60]);
+    check($qualified->status === 200 && preg_match('/^sid_recent=[a-f0-9]{64};/', $qualified->headers['Set-Cookie'][0] ?? '') === 1,
+        'recent Google authentication did not issue proof');
+    $deadline = $pdo->prepare('SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), recent_auth_expires_at) FROM user_sessions WHERE session_id = ?');
+    $deadline->execute([explode('.', $sid[1], 2)[0]]);
+    check(abs((int) $deadline->fetchColumn() - 840) <= 5, 'Google proof deadline was not based on provider authentication time');
 
     // 2. An unlinked Google account without an invite is rejected.
     fails(fn() => signIn($controller, googleToken($signingKey, "sub-stranger-{$suffix}", "google-stranger-{$suffix}@example.test")), 401, 'UNAUTHENTICATED', 'unlinked Google account without invite');

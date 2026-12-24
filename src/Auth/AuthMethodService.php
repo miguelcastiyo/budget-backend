@@ -88,17 +88,11 @@ final class AuthMethodService
 
     private function mutate(int $userId, callable $operation): void
     {
-        $this->pdo->beginTransaction();
-        try {
-            $stmt = $this->pdo->prepare('SELECT id FROM users WHERE id = :user_id FOR UPDATE');
-            $stmt->execute([':user_id' => $userId]);
-            if (!$stmt->fetch()) throw new HttpException(404, 'NOT_FOUND', 'User not found.');
+        $transaction = new SessionTransaction($this->pdo);
+        $transaction->run(function () use ($transaction, $userId, $operation): void {
+            $transaction->lockAccount($userId);
             $operation();
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
+        });
     }
 
     private function timestamp(mixed $value): ?string

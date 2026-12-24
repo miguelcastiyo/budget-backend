@@ -73,7 +73,7 @@ final class DeviceController
         $this->recentAuth->requireRecentInteractiveSession($ctx);
         $id = (string) ($params['device_id'] ?? $params['session_id'] ?? '');
         if ($id === '') throw new HttpException(422, 'VALIDATION_ERROR', 'Session id is required');
-        return Response::json($this->lifecycle->remove($ctx, $request, $id));
+        return Response::json($this->lifecycle->remove($ctx, $request, $id, $this->recentAuth));
     }
 
     private static function label(string $userAgent, string $clientType): string

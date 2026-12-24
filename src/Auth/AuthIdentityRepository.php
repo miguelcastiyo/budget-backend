@@ -20,9 +20,9 @@ final class AuthIdentityRepository
     }
 
     /** @return array<string,mixed>|false */
-    public function findForUserAndProvider(int $userId, string $provider): array|false
+    public function findForUserAndProvider(int $userId, string $provider, bool $forUpdate = false): array|false
     {
-        $stmt = $this->pdo->prepare('SELECT id, user_id, provider, provider_subject, provider_email, provider_email_verified FROM auth_identities WHERE user_id = :user_id AND provider = :provider LIMIT 1');
+        $stmt = $this->pdo->prepare('SELECT id, user_id, provider, provider_subject, provider_email, provider_email_verified FROM auth_identities WHERE user_id = :user_id AND provider = :provider LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : ''));
         $stmt->execute([':user_id' => $userId, ':provider' => $provider]);
         return $stmt->fetch();
     }

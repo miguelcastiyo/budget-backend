@@ -196,6 +196,8 @@ final class App
         $add('POST', '/auth/invitations/accept-password', fn(Request $request) => $invitationController->acceptPassword($request));
         $add('POST', '/auth/invitations/accept-google', fn(Request $request) => $invitationController->acceptGoogle($request));
         $add('POST', '/auth/sessions/password', fn(Request $request) => $sessionController->passwordSignIn($request));
+        $add('POST', '/auth/sessions/google/options', fn(Request $request) => $sessionController->googleOptions($request));
+        $add('POST', '/auth/sessions/reauth/google/options', fn(Request $request) => $sessionController->googleReauthOptions($request));
         $add('POST', '/auth/sessions/google', fn(Request $request) => $sessionController->googleSignIn($request));
         $add('POST', '/auth/passkeys/options', fn(Request $request) => $passkeyController->signInOptions($request));
         $add('POST', '/auth/sessions/passkey', fn(Request $request) => $passkeyController->signIn($request));
@@ -284,17 +286,22 @@ final class App
     /**
      * When authentication extended a cookie session, re-send the cookie with
      * the new lifetime so the browser keeps it as long as the server does.
-     * A response that already sets a cookie (sign-in, sign-out) wins.
+     * Explicit sid changes take precedence. Recent-auth cookies are sent separately.
      */
     private function withRenewedSessionCookie(Response $response): Response
     {
         $renewal = $this->auth->takeCookieRenewal();
-        if ($renewal === null || isset($response->headers['Set-Cookie'])) {
+        if ($renewal === null) {
             return $response;
+        }
+        foreach ((array) ($response->headers['Set-Cookie'] ?? []) as $cookie) {
+            if (str_starts_with($cookie, 'sid=')) {
+                return $response;
+            }
         }
 
         return $response
-            ->withHeader('Set-Cookie', $this->sessionIssuer->sessionCookieHeader($renewal['token'], $renewal['max_age']))
+            ->withCookie($this->sessionIssuer->sessionCookieHeader($renewal['token'], $renewal['max_age']))
             ->withHeader('Cache-Control', 'no-store');
     }
 
@@ -304,7 +311,7 @@ final class App
         $path = $this->normalizePath($request->path);
         $clientIdentifier = $this->clientIdentifier($request);
 
-        if ($method === 'POST' && in_array($path, ['/auth/sessions/password', '/auth/sessions/google', '/auth/sessions/passkey', '/auth/sessions/reauth'], true)) {
+        if ($method === 'POST' && in_array($path, ['/auth/sessions/password', '/auth/sessions/google', '/auth/sessions/passkey', '/auth/sessions/reauth', '/auth/sessions/google/options', '/auth/sessions/reauth/google/options'], true)) {
             $max = $this->config->getInt('RATE_LIMIT_AUTH_MAX', 10);
             $window = $this->config->getInt('RATE_LIMIT_AUTH_WINDOW_SECONDS', 60);
             $this->rateLimiter->hit('auth:' . $path . ':' . $clientIdentifier, $max, $window);
@@ -426,42 +433,11 @@ final class App
 
     private function hitAuthenticatedRateLimit(Request $request, string $bucket, int $max, int $windowSeconds): void
     {
-        $actorIdentifier = $this->requestCredentialIdentifier($request);
         $clientIdentifier = $this->clientIdentifier($request);
-
-        $this->rateLimiter->hit($bucket . ':actor:' . $actorIdentifier, $max, $windowSeconds);
         $this->rateLimiter->hit($bucket . ':client:' . $clientIdentifier, max($max * 5, $max), $windowSeconds);
-    }
-
-    private function requestCredentialIdentifier(Request $request): string
-    {
-        $authHeader = (string) ($request->header('Authorization') ?? '');
-        if (str_starts_with($authHeader, 'Session ')) {
-            $sessionId = $this->sessionIdFromToken(trim(substr($authHeader, 8)));
-            if ($sessionId !== null) {
-                return 'session:' . hash('sha256', $sessionId);
-            }
-        }
-
-        $cookieToken = (string) ($request->cookies['sid'] ?? '');
-        if ($cookieToken !== '') {
-            $sessionId = $this->sessionIdFromToken($cookieToken);
-            if ($sessionId !== null) {
-                return 'session:' . hash('sha256', $sessionId);
-            }
-        }
-
-        return 'client:' . $this->clientIdentifier($request);
-    }
-
-    private function sessionIdFromToken(string $token): ?string
-    {
-        $parts = explode('.', $token, 2);
-        if (count($parts) !== 2 || trim($parts[0]) === '') {
-            return null;
-        }
-
-        return trim($parts[0]);
+        $auth = $this->auth->primeAuth($request);
+        $actorIdentifier = hash('sha256', (string) $auth->sessionId);
+        $this->rateLimiter->hit($bucket . ':actor:session:' . $actorIdentifier, $max, $windowSeconds);
     }
 
     private function normalizePath(string $path): string

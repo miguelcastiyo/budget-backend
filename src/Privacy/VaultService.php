@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Privacy;
 
 use App\Auth\AuthContext;
+use App\Auth\SessionTransaction;
 use App\Http\HttpException;
 use App\Security\AuditLogger;
 use App\Support\Str;
@@ -40,45 +41,45 @@ final class VaultService
         $this->recentAuth->requireRecentInteractiveSession($auth);
         $userId = $auth->userId();
         $data = $this->validatePayload($payload);
-        $this->pdo->beginTransaction();
         try {
-            // Serialize setup and retries for the account, including the case
-            // where no Vault row exists yet. A Vault-row lock alone cannot do that.
-            $account = $this->pdo->prepare('SELECT financial_privacy_state FROM users WHERE id = :user_id FOR UPDATE');
-            $account->execute([':user_id' => $userId]);
-            $rawState = $account->fetchColumn();
-            if ($rawState === false) throw new HttpException(404, 'USER_NOT_FOUND', 'User not found');
-            $state = FinancialPrivacyState::fromDatabase($rawState);
-            $existing = $this->vaults->findByUser($userId);
-            if ($existing !== null) {
-                if (!$this->matches($existing, $data)) {
-                    throw new HttpException(409, 'VAULT_ALREADY_INITIALIZED', 'Vault is already initialized');
+            $result = (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($userId, $data): array {
+                // Serialize setup and retries for the account, including the case
+                // where no Vault row exists yet. A Vault-row lock alone cannot do that.
+                $account = $this->pdo->prepare('SELECT financial_privacy_state FROM users WHERE id = :user_id FOR UPDATE');
+                $account->execute([':user_id' => $userId]);
+                $rawState = $account->fetchColumn();
+                if ($rawState === false) throw new HttpException(404, 'USER_NOT_FOUND', 'User not found');
+                $state = FinancialPrivacyState::fromDatabase($rawState);
+                $existing = $this->vaults->findByUser($userId);
+                if ($existing !== null) {
+                    if (!$this->matches($existing, $data)) {
+                        throw new HttpException(409, 'VAULT_ALREADY_INITIALIZED', 'Vault is already initialized');
+                    }
+                    if ($state === FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
+                        $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
+                        $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
+                    }
+                    return ['vault' => $existing, 'idempotent' => true];
                 }
-                if ($state === FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
-                    $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
-                    $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
+                if ($state !== FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
+                    throw new HttpException(409, 'PRIVACY_STATE_CONFLICT', 'Vault initialization is unavailable in the current financial privacy state');
                 }
-                $this->pdo->commit();
-                return $this->response($existing) + ['idempotent' => true];
-            }
-            if ($state !== FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
-                throw new HttpException(409, 'PRIVACY_STATE_CONFLICT', 'Vault initialization is unavailable in the current financial privacy state');
-            }
-            $vault = $this->vaults->create($userId, Str::randomId('vault'), $data);
-            $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
-            $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
-            $this->pdo->commit();
+                $vault = $this->vaults->create($userId, Str::randomId('vault'), $data);
+                $this->pdo->prepare('INSERT IGNORE INTO encrypted_record_sync_state (user_id, next_sync_sequence) VALUES (:user_id, 0)')->execute([':user_id' => $userId]);
+                $this->states->transitionInTransaction($userId, FinancialPrivacyState::ENCRYPTED);
+                return ['vault' => $vault, 'idempotent' => false];
+            });
         } catch (PDOException $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
             if (($e->errorInfo[0] ?? '') === '23000') {
                 throw new HttpException(409, 'VAULT_ALREADY_INITIALIZED', 'Vault is already initialized');
             }
             throw $e;
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
         }
 
+        $vault = $result['vault'];
+        if ($result['idempotent']) {
+            return $this->response($vault) + ['idempotent' => true];
+        }
         if ($request !== null) {
             $this->audit->record(
                 $request,
@@ -97,49 +98,53 @@ final class VaultService
     public function replacePassphrase(AuthContext $auth, array $payload, ?\App\Http\Request $request = null): array
     {
         $this->recentAuth->requireRecentInteractiveSession($auth);
-        $existing = $this->vaults->findByUser($auth->userId());
-        if ($existing === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
-        $wrapper = is_array($payload['passphrase_wrap'] ?? null) ? $payload['passphrase_wrap'] : [];
-        $data = $this->validatePassphraseWrapper($wrapper);
-        $vault = $this->vaults->replacePassphraseWrapper($auth->userId(), $data);
-        // A Vault credential change ends every unlock grace, on every device.
-        $this->unlockGrace?->deleteForUser($auth->userId());
-        if ($request !== null) {
-            $this->audit->record(
-                $request,
-                $auth->userId(),
-                $auth->authType,
-                'vault.passphrase_rotated',
-                'financial_vault',
-                (string) $vault['vault_id'],
-                ['result' => 'updated']
-            );
-        }
-        return $this->response($vault);
+        return (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $payload): array {
+            $existing = $this->vaults->findByUser($auth->userId());
+            if ($existing === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
+            $wrapper = is_array($payload['passphrase_wrap'] ?? null) ? $payload['passphrase_wrap'] : [];
+            $data = $this->validatePassphraseWrapper($wrapper);
+            $vault = $this->vaults->replacePassphraseWrapper($auth->userId(), $data);
+            // A Vault credential change ends every unlock grace, on every device.
+            $this->unlockGrace?->deleteForUser($auth->userId());
+            if ($request !== null) {
+                $this->audit->record(
+                    $request,
+                    $auth->userId(),
+                    $auth->authType,
+                    'vault.passphrase_rotated',
+                    'financial_vault',
+                    (string) $vault['vault_id'],
+                    ['result' => 'updated']
+                );
+            }
+            return $this->response($vault);
+        });
     }
 
     public function replaceRecovery(AuthContext $auth, array $payload, ?\App\Http\Request $request = null): array
     {
         $this->recentAuth->requireRecentInteractiveSession($auth);
-        $existing = $this->vaults->findByUser($auth->userId());
-        if ($existing === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
-        $recovery = is_array($payload['recovery_wrap'] ?? null) ? $payload['recovery_wrap'] : [];
-        $wrapped = $this->decodeBinary($recovery['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
-        if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
-        $vault = $this->vaults->replaceRecoveryWrapper($auth->userId(), $wrapped);
-        $this->unlockGrace?->deleteForUser($auth->userId());
-        if ($request !== null) {
-            $this->audit->record(
-                $request,
-                $auth->userId(),
-                $auth->authType,
-                'vault.recovery_rotated',
-                'financial_vault',
-                (string) $vault['vault_id'],
-                ['result' => 'updated']
-            );
-        }
-        return $this->response($vault);
+        return (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $payload): array {
+            $existing = $this->vaults->findByUser($auth->userId());
+            if ($existing === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
+            $recovery = is_array($payload['recovery_wrap'] ?? null) ? $payload['recovery_wrap'] : [];
+            $wrapped = $this->decodeBinary($recovery['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
+            if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
+            $vault = $this->vaults->replaceRecoveryWrapper($auth->userId(), $wrapped);
+            $this->unlockGrace?->deleteForUser($auth->userId());
+            if ($request !== null) {
+                $this->audit->record(
+                    $request,
+                    $auth->userId(),
+                    $auth->authType,
+                    'vault.recovery_rotated',
+                    'financial_vault',
+                    (string) $vault['vault_id'],
+                    ['result' => 'updated']
+                );
+            }
+            return $this->response($vault);
+        });
     }
 
     /** @return array<string,mixed> */

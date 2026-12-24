@@ -15,6 +15,16 @@ final class AuthService
     /** @var array{token:string,max_age:int}|null */
     private ?array $cookieRenewal = null;
 
+    private ?Request $primedRequest = null;
+    private ?AuthContext $primedAuth = null;
+
+    public function primeAuth(Request $request): AuthContext
+    {
+        $auth = $this->requireAuth($request);
+        $this->primedRequest = $request;
+        return $this->primedAuth = $auth;
+    }
+
     public function __construct(
         private readonly PDO $pdo,
         private readonly Config $config
@@ -22,18 +32,22 @@ final class AuthService
     {
     }
 
-    public function requireAuth(Request $request): AuthContext
+    public function requireAuth(Request $request, bool $touch = true): AuthContext
     {
+        if ($this->primedRequest === $request && $this->primedAuth !== null) {
+            return $this->primedAuth;
+        }
+
         $authHeader = (string) ($request->header('Authorization') ?? '');
 
         if (str_starts_with($authHeader, 'Session ')) {
             $token = trim(substr($authHeader, 8));
-            return $this->authenticateSessionToken($token, $request, 'header');
+            return $this->authenticateSessionToken($token, $request, 'header', $touch);
         }
 
-        $cookieToken = (string) ($request->cookies['sid'] ?? '');
-        if ($cookieToken !== '') {
-            return $this->authenticateSessionToken($cookieToken, $request, 'cookie');
+        $cookieToken = $request->cookies['sid'] ?? null;
+        if (is_string($cookieToken) && $cookieToken !== '') {
+            return $this->authenticateSessionToken($cookieToken, $request, 'cookie', $touch);
         }
 
         throw new HttpException(401, 'UNAUTHENTICATED', 'Authentication required');
@@ -46,7 +60,7 @@ final class AuthService
         }
     }
 
-    private function authenticateSessionToken(string $token, Request $request, string $source): AuthContext
+    private function authenticateSessionToken(string $token, Request $request, string $source, bool $touch): AuthContext
     {
         $parts = explode('.', $token, 2);
         if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') {
@@ -61,6 +75,8 @@ SELECT
   us.session_id,
   us.device_id AS device_id,
   us.csrf_token_hash,
+  us.recent_auth_token_hash,
+  us.recent_auth_expires_at,
   us.last_seen_at,
   us.last_authenticated_at AS session_last_authenticated_at,
   us.created_at AS session_created_at,
@@ -94,6 +110,8 @@ SQL;
             throw new HttpException(401, 'UNAUTHENTICATED', 'Session is invalid or expired');
         }
 
+        $sessionId = (string) $row['session_id'];
+        $csrfToken = SessionIssuer::csrfToken($sessionId, $sessionSecret);
         if ($source === 'cookie' && $this->isCsrfProtectedMethod($request->method)) {
             $providedCsrfToken = trim((string) ($request->header('X-CSRF-Token') ?? ''));
             if ($providedCsrfToken === '') {
@@ -101,32 +119,53 @@ SQL;
             }
 
             $csrfTokenHash = (string) ($row['csrf_token_hash'] ?? '');
-            if ($csrfTokenHash === '' || !hash_equals($csrfTokenHash, Str::hashSha256($providedCsrfToken))) {
+            if (!hash_equals($csrfToken, $providedCsrfToken) && !hash_equals($csrfTokenHash, Str::hashSha256($providedCsrfToken))) {
                 throw new HttpException(403, 'FORBIDDEN', 'Invalid CSRF token');
             }
         }
 
-        if ($this->shouldTouchSession($row['last_seen_at'] ?? null)) {
-            $renewedExpiry = $this->renewedExpiry($row['session_expires_at'] ?? null, $row['session_created_at'] ?? null);
-            if ($renewedExpiry === null) {
-                $touch = $this->pdo->prepare('UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE session_id = :session_id');
-                $touch->execute([':session_id' => $sessionId]);
-            } else {
-                $touch = $this->pdo->prepare('UPDATE user_sessions SET last_seen_at = CURRENT_TIMESTAMP, expires_at = :expires_at WHERE session_id = :session_id AND revoked_at IS NULL');
-                $touch->execute([':expires_at' => gmdate('Y-m-d H:i:s', $renewedExpiry), ':session_id' => $sessionId]);
-                if ($source === 'cookie' && $touch->rowCount() === 1) {
-                    $this->cookieRenewal = ['token' => $token, 'max_age' => max(0, $renewedExpiry - time())];
+        if ($touch && $this->shouldTouchSession($row['last_seen_at'] ?? null)) {
+            $expiry = $this->touchSession($sessionId, $sessionSecretHash, (int) $row['id']);
+            if ($expiry !== null) {
+                $row['session_expires_at'] = gmdate('Y-m-d H:i:s', $expiry);
+                if ($source === 'cookie') {
+                    $this->cookieRenewal = ['token' => $token, 'max_age' => max(0, $expiry - time())];
                 }
             }
         }
+
+        $proof = $source === 'cookie'
+            ? ($request->cookies['sid_recent'] ?? null)
+            : $request->header('X-Recent-Auth-Token');
 
         return new AuthContext(
             $row,
             'session',
             $sessionId,
             $source,
-            (string) ($row['device_id'] ?? '')
+            (string) ($row['device_id'] ?? ''),
+            $sessionSecretHash,
+            is_string($proof) && $proof !== '' ? Str::hashSha256($proof) : null,
+            $source === 'cookie' ? $csrfToken : null
         );
+    }
+
+    private function touchSession(string $sessionId, string $secretHash, int $userId): ?int
+    {
+        $transaction = new SessionTransaction($this->pdo);
+        return $transaction->run(function () use ($transaction, $sessionId, $secretHash, $userId): ?int {
+            // The locking read is followed by a fresh database clock read.
+            $row = $transaction->lockSession(new AuthContext(['id' => $userId], 'session', $sessionId, secretHash: $secretHash));
+            if (!$this->shouldTouchSession($row['last_seen_at'])) {
+                return null;
+            }
+            $expiry = $this->renewedExpiry($row['session_expires_at'], $row['session_created_at']);
+            $touch = $this->pdo->prepare(
+                'UPDATE user_sessions SET last_seen_at = UTC_TIMESTAMP(), expires_at = COALESCE(:expires_at, expires_at) WHERE session_id = :session_id'
+            );
+            $touch->execute([':expires_at' => $expiry === null ? null : gmdate('Y-m-d H:i:s', $expiry), ':session_id' => $sessionId]);
+            return $expiry;
+        });
     }
 
     /**
@@ -137,6 +176,8 @@ SQL;
      */
     public function takeCookieRenewal(): ?array
     {
+        $this->primedRequest = null;
+        $this->primedAuth = null;
         $renewal = $this->cookieRenewal;
         $this->cookieRenewal = null;
         return $renewal;

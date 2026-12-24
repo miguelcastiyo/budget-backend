@@ -11,6 +11,7 @@ namespace App\Support;
 final class UserProfileRules
 {
     private const THEMES = ['light', 'dark', 'system'];
+    // Color themes.
     private const ACCENTS = ['sage', 'ocean', 'teal', 'plum', 'ink'];
     private const AVATAR_URL_MAX_LENGTH = 512;
 

@@ -2,7 +2,6 @@
 
 declare(strict_types=1);
 
-use App\Auth\AuthContext;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Privacy\FinancialPrivacyStateService;
@@ -16,6 +15,7 @@ if (getenv('PRIVACY_PARITY_TEST') !== '1') { fwrite(STDERR, "Refusing Vault conc
 $dsn = (string) getenv('DB_DSN');
 if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($match[1], '_privacy_parity_test')) { fwrite(STDERR, "DB_DSN must point to the dedicated *_privacy_parity_test database\n"); exit(2); }
 require __DIR__ . '/../src/bootstrap.php';
+require __DIR__ . '/support/SessionFixture.php';
 function vaultRaceConnection(): PDO { return new PDO((string) getenv('DB_DSN'), (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC]); }
 function vaultRaceB64(string $value): string { return rtrim(strtr(base64_encode($value), '+/', '-_'), '='); }
 function vaultRacePayload(string $variant): array {
@@ -27,10 +27,10 @@ if (($argv[1] ?? '') === 'worker') {
     [$unused, $mode, $user, $directory, $index, $variant] = $argv;
     $pdo = vaultRaceConnection();
     $service = new VaultService($pdo, new VaultRepository($pdo), new FinancialPrivacyStateService($pdo), new RecentAuthGuard(Config::load(dirname(__DIR__))), new AuditLogger($pdo));
-    $auth = new AuthContext(['id' => (int) $user, 'role' => 'member', 'session_created_at' => gmdate('Y-m-d H:i:s')], 'session', 'vault-race-' . $index);
     file_put_contents($directory . '/ready-' . $index, 'ready');
     $deadline = microtime(true) + 20;
     while (!is_file($directory . '/start')) { if (microtime(true) > $deadline) exit(3); usleep(10000); }
+    [$auth] = issueSessionFixture($pdo, Config::load(dirname(__DIR__)), (int) $user);
     try { $result = $service->initialize($auth, vaultRacePayload($variant)); echo json_encode(['status' => 'ok', 'vault_id' => $result['vault_id'], 'idempotent' => $result['idempotent'] ?? false]); }
     catch (HttpException $error) { echo json_encode(['status' => 'error', 'code' => $error->errorCode]); }
     exit(0);
@@ -75,6 +75,7 @@ try {
     foreach ($userIds as $userId) {
         $pdo->prepare('DELETE FROM encrypted_record_sync_state WHERE user_id = :id')->execute([':id' => $userId]);
         $pdo->prepare('DELETE FROM user_financial_vaults WHERE user_id = :id')->execute([':id' => $userId]);
+        $pdo->prepare('DELETE FROM user_sessions WHERE user_id = :id')->execute([':id' => $userId]);
         $pdo->prepare('DELETE FROM users WHERE id = :id')->execute([':id' => $userId]);
     }
     foreach (['ready-0', 'ready-1', 'start'] as $file) @unlink($directory . '/' . $file);

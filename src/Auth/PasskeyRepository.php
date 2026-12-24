@@ -37,9 +37,9 @@ final class PasskeyRepository
         return is_string($value) ? $value : null;
     }
 
-    public function findByCredentialId(string $credentialId): ?array
+    public function findByCredentialId(string $credentialId, bool $forUpdate = false): ?array
     {
-        $stmt = $this->pdo->prepare('SELECT * FROM passkey_credentials WHERE credential_id = :credential_id LIMIT 1');
+        $stmt = $this->pdo->prepare('SELECT * FROM passkey_credentials WHERE credential_id = :credential_id LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : ''));
         $stmt->bindValue(':credential_id', $credentialId, PDO::PARAM_LOB);
         $stmt->execute();
         $row = $stmt->fetch();

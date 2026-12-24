@@ -62,6 +62,7 @@ final class RetentionPruner
                     [':expired_cutoff' => $expiredCutoff, ':revoked_cutoff' => $expiredCutoff]
                 ),
                 'webauthn_challenges' => $this->deleteInBatches('webauthn_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
+                'google_session_challenges' => $this->deleteInBatches('google_session_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
                 'passkey_challenges' => $this->deleteInBatches('passkey_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
                 'email_change_requests' => $this->deleteInBatches('email_change_requests', 'expires_at < :cutoff', [':cutoff' => $expiredCutoff]),
                 'password_reset_requests' => $this->deleteInBatches('password_reset_requests', 'expires_at < :cutoff', [':cutoff' => $expiredCutoff]),

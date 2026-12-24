@@ -15,7 +15,7 @@ final class OperationalMetadata
         'total_rows', 'valid_rows', 'imported_rows', 'duplicate_rows', 'invalid_rows', 'skipped_rows', 'sync_sequence',
     ];
     private const NEVER_KEYS = [
-        'authorization', 'cookie', 'set-cookie', 'token', 'jwt', 'session', 'csrf', 'password',
+        'authorization', 'cookie', 'set-cookie', 'token', 'jwt', 'session', 'csrf', 'password', 'nonce',
         'secret', 'api_key', 'key', 'private_key', 'recovery_key', 'wrapped_key', 'plaintext',
         'payload', 'request_body', 'response_body', 'amount', 'name', 'description', 'notes',
         'date', 'category', 'tag', 'card', 'income', 'balance', 'goal', 'transaction', 'csv_row',

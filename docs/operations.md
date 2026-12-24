@@ -102,6 +102,32 @@ it may predate encrypted cutover, resurrect revoked sessions, or contain old
 wrappers. Review migrations and privacy state before any DNS or authority
 switch.
 
+## Session hardening rollout
+
+1. Apply `20261222_harden_session_authentication.sql` before deploying the PHP
+   code. The migration keeps existing session credentials and expiry dates.
+2. Set `SESSION_WEB_ALLOWED_ORIGINS` to the exact browser application origins,
+   including the scheme and any non-default port. Configure local origins
+   separately from production. Confirm that the proxy preserves the browser
+   Origin and separate Set-Cookie response headers.
+3. Deploy the client updates with the additive backend. An explicit
+   `SESSION_HARDENING_ENFORCED=0` temporarily permits the previous recent-auth
+   checks and browser sign-in contract during a coordinated rollout. Confirm
+   that the staging Google client can deliver the signed `auth_time` claim
+   using Google Identity Services and that stale evidence leaves routine
+   sign-in available. Verify password and passkey confirmation, native proof
+   headers, and Google-only onboarding before restoring enforcement.
+4. Enable `SESSION_HARDENING_ENFORCED=1` and monitor aggregated sign-in latency,
+   auth 401 and 403 rates, and Google confirmation failures. Existing sessions
+   can keep working for ordinary requests and may require confirmation at
+   their first sensitive action. Keep the additive migration during rollback.
+
+Provider evidence is requested with the Google Identity Services
+`essential_claims` setting. Enable the authentication-time claim for the
+staging and production OAuth clients and verify Google-only guidance on both
+desktop and mobile. See [Google's security bundle](https://developers.google.com/identity/siwg/security-bundle).
+Keep both session credentials, nonce values, and Google tokens out of logs.
+
 ## Data retention prune
 
 `scripts/prune_expired.php` deletes data the application no longer needs and
@@ -123,7 +149,7 @@ Check runs with `journalctl -t budget-prune` (or `grep budget-prune /var/log/sys
 | --- | --- |
 | `user_sessions` (unlock grace keys cascade) | expired or revoked more than `RETENTION_EXPIRED_DAYS` (30) ago |
 | `email_change_requests`, `password_reset_requests` | expired more than `RETENTION_EXPIRED_DAYS` ago |
-| `webauthn_challenges`, `passkey_challenges` | expired more than a day ago |
+| `webauthn_challenges`, `passkey_challenges`, `google_session_challenges` | expired more than a day ago |
 | `encrypted_record_batches` (replay results, contain ciphertext) | created more than `RETENTION_BATCH_REPLAY_DAYS` (7) ago |
 | `audit_logs` | created more than `AUDIT_LOG_RETENTION_DAYS` (365) ago; `0` keeps them forever, never fewer than 30 days |
 | rate-limit and proxy-monitor files in `RATE_LIMIT_STORAGE_PATH` | untouched for a day |

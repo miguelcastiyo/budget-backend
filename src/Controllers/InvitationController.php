@@ -370,6 +370,7 @@ SQL;
                 ['field' => 'client_type', 'message' => 'must be web or native'],
             ]);
         }
+        $this->sessions->requireWebOrigin($request, $clientType);
 
         $this->pdo->beginTransaction();
         try {
@@ -440,6 +441,7 @@ SQL;
                 ['field' => 'client_type', 'message' => 'must be web or native'],
             ]);
         }
+        $this->sessions->requireWebOrigin($request, $clientType);
 
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
         $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
@@ -490,7 +492,8 @@ SQL;
                 ]
             );
 
-            $session = $this->sessions->create($userId, $clientType, $request);
+            $authTime = $this->sessions->googleChallenges()->authenticate($googleIdentity, $payload['challenge_id'] ?? null);
+            $session = $this->sessions->create($userId, $clientType, $request, $authTime, interactive: $authTime !== null);
 
             $this->pdo->commit();
 

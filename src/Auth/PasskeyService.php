@@ -125,10 +125,7 @@ final class PasskeyService
         }
 
         $passkeyId = Str::randomId('pk');
-        $this->pdo->beginTransaction();
-        try {
-            // Serialize registrations per user so the cap can't be raced.
-            $this->pdo->prepare('SELECT id FROM users WHERE id = :id FOR UPDATE')->execute([':id' => $auth->userId()]);
+        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $record, $passkeyId, $name): void {
             if ($this->passkeys->countForUser($auth->userId()) >= self::MAX_PER_USER) {
                 throw new HttpException(409, 'PASSKEY_LIMIT_REACHED', 'Remove a passkey before adding another');
             }
@@ -155,11 +152,7 @@ final class PasskeyService
                 $passkeyId,
                 []
             );
-            $this->pdo->commit();
-        } catch (Throwable $e) {
-            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            throw $e;
-        }
+        });
 
         foreach ($this->passkeys->listForUser($auth->userId()) as $row) {
             if ((string) $row['passkey_id'] === $passkeyId) return $this->toApi($row);
@@ -171,10 +164,10 @@ final class PasskeyService
     {
         $this->interactive($auth);
         $this->recentAuth->requireRecentInteractiveSession($auth);
-        if (!$this->passkeys->delete($auth->userId(), $passkeyId)) {
-            throw new HttpException(404, 'PASSKEY_NOT_FOUND', 'Passkey not found');
-        }
-        try {
+        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $passkeyId): void {
+            if (!$this->passkeys->delete($auth->userId(), $passkeyId)) {
+                throw new HttpException(404, 'PASSKEY_NOT_FOUND', 'Passkey not found');
+            }
             $this->audit->record(
                 $request,
                 $auth->userId(),
@@ -184,9 +177,7 @@ final class PasskeyService
                 $passkeyId,
                 []
             );
-        } catch (Throwable) {
-            // The removal is already committed.
-        }
+        });
     }
 
     /** Options for a usernameless sign-in: no allowCredentials, so the OS offers every passkey for this site. */
@@ -206,6 +197,7 @@ final class PasskeyService
                 ['field' => 'client_type', 'message' => 'must be web or native'],
             ]);
         }
+        $this->sessions->requireWebOrigin($request, $clientType);
         $challengeId = $this->challengeId($payload);
         $credential = $this->relyingParty->credential($payload);
 
@@ -223,22 +215,26 @@ final class PasskeyService
         if ($responseHandle === '' || !hash_equals((string) $row['user_handle'], $responseHandle)) $this->signInFailed();
 
         $userId = (int) $row['user_id'];
-        $active = $this->pdo->prepare('SELECT is_active FROM users WHERE id = :id LIMIT 1');
-        $active->execute([':id' => $userId]);
-        if ((int) $active->fetchColumn() !== 1) $this->signInFailed();
-
-        $this->verifyAssertion($row, $credential, (string) $challenge['options_json'], null);
-
-        $session = $this->sessions->create($userId, $clientType, $request);
-        $this->audit->record(
-            $request,
-            $userId,
-            'session',
-            'session.passkey_signin',
-            'passkey',
-            (string) $row['passkey_id'],
-            ['method' => 'passkey']
-        );
+        $transaction = new SessionTransaction($this->pdo);
+        $session = $transaction->run(function () use ($transaction, $userId, $row, $credential, $challenge, $clientType, $request): array {
+            $transaction->lockAccount($userId);
+            $current = $this->passkeys->findByCredentialId($credential->rawId, forUpdate: true);
+            if ($current === null || (int) $current['id'] !== (int) $row['id']) {
+                $this->signInFailed();
+            }
+            $this->verifyAssertion($current, $credential, (string) $challenge['options_json'], null);
+            $session = $this->sessions->create($userId, $clientType, $request);
+            $this->audit->record(
+                $request,
+                $userId,
+                'session',
+                'session.passkey_signin',
+                'passkey',
+                (string) $current['passkey_id'],
+                ['method' => 'passkey']
+            );
+            return $session;
+        });
         return $this->sessions->respond($userId, $session, $clientType);
     }
 
@@ -256,21 +252,32 @@ final class PasskeyService
         return $this->saveOptions(self::PURPOSE_REAUTHENTICATION, $auth->userId(), $auth->sessionId, $challenge, $options, $ttl);
     }
 
-    /** Verifies a re-authentication assertion; the caller refreshes the session. */
-    public function verifyReauthentication(AuthContext $auth, array $payload): void
+    /** Consume the challenge before the transaction so a failed assertion cannot reuse it. */
+    public function prepareReauthentication(AuthContext $auth, array $payload): array
     {
         $this->interactive($auth);
         $challengeId = $this->challengeId($payload);
         $credential = $this->relyingParty->credential($payload);
         $challenge = $this->passkeys->consumeChallenge($challengeId, self::PURPOSE_REAUTHENTICATION, $auth->userId(), $auth->sessionId);
         if ($challenge === null || !$credential->response instanceof AuthenticatorAssertionResponse) {
-            throw new HttpException(401, 'UNAUTHENTICATED', 'Account verification failed');
+            throw new HttpException(401, 'REAUTH_VERIFICATION_FAILED', 'Account verification failed');
         }
-        $row = $this->passkeys->findByCredentialId($credential->rawId);
+        return [$credential, (string) $challenge['options_json']];
+    }
+
+    /** The caller holds the account and session locks until the proof commits. */
+    public function verifyReauthentication(AuthContext $auth, array $assertion): void
+    {
+        [$credential, $options] = $assertion;
+        $row = $this->passkeys->findByCredentialId($credential->rawId, forUpdate: true);
         if ($row === null || (int) $row['user_id'] !== $auth->userId()) {
-            throw new HttpException(401, 'UNAUTHENTICATED', 'Account verification failed');
+            throw new HttpException(401, 'REAUTH_VERIFICATION_FAILED', 'Account verification failed');
         }
-        $this->verifyAssertion($row, $credential, (string) $challenge['options_json'], (string) $row['user_handle'], 'Account verification failed');
+        try {
+            $this->verifyAssertion($row, $credential, $options, (string) $row['user_handle'], 'Account verification failed');
+        } catch (HttpException) {
+            throw new HttpException(401, 'REAUTH_VERIFICATION_FAILED', 'Account verification failed');
+        }
     }
 
     private function verifyAssertion(array $row, PublicKeyCredential $credential, string $optionsJson, ?string $userHandle, string $failure = 'Passkey sign-in failed'): void

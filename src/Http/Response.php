@@ -6,7 +6,7 @@ namespace App\Http;
 
 final class Response
 {
-    /** @param array<string, string> $headers */
+    /** @param array<string, string|list<string>> $headers */
     private function __construct(
         public readonly int $status,
         public readonly string $body,
@@ -46,11 +46,21 @@ final class Response
         return new self($this->status, $this->body, $headers, $this->stream);
     }
 
+    public function withCookie(string $value): self
+    {
+        $headers = $this->headers;
+        $headers['Set-Cookie'] = [...(array) ($headers['Set-Cookie'] ?? []), $value];
+
+        return new self($this->status, $this->body, $headers, $this->stream);
+    }
+
     public function send(): void
     {
         http_response_code($this->status);
         foreach ($this->headers as $name => $value) {
-            header($name . ': ' . $value, true);
+            foreach ((array) $value as $entry) {
+                header($name . ': ' . $entry, strcasecmp($name, 'Set-Cookie') !== 0);
+            }
         }
 
         if (is_callable($this->stream)) {

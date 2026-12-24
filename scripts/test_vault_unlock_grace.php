@@ -18,6 +18,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 }
 
 require __DIR__ . '/../src/bootstrap.php';
+require __DIR__ . '/support/SessionFixture.php';
 
 use App\Auth\AuthContext;
 use App\Core\Config;
@@ -76,11 +77,8 @@ function createVault(PDO $pdo, int $userId): void
 /** Inserts a live session and returns an AuthContext for it. */
 function session(PDO $pdo, int $userId, string $deviceId): AuthContext
 {
-    $sessionId = Str::randomId('ses');
-    $pdo->prepare("INSERT INTO user_sessions (session_id, user_id, device_id, session_secret_hash, csrf_token_hash, client_type, user_agent, last_seen_at, last_authenticated_at, expires_at)
-                   VALUES (:session_id, :user_id, :device_id, :secret, :csrf, 'web', 'unlock-grace-test', UTC_TIMESTAMP(), UTC_TIMESTAMP(), DATE_ADD(UTC_TIMESTAMP(), INTERVAL 7 DAY))")
-        ->execute([':session_id' => $sessionId, ':user_id' => $userId, ':device_id' => $deviceId, ':secret' => Str::hashSha256(Str::randomHex(20)), ':csrf' => Str::hashSha256(Str::randomHex(20))]);
-    return new AuthContext(['id' => $userId, 'role' => 'member', 'session_last_authenticated_at' => gmdate('Y-m-d H:i:s')], 'session', $sessionId, 'cookie', $deviceId);
+    [$auth] = issueSessionFixture($pdo, config(), $userId, $deviceId);
+    return $auth;
 }
 function graceRows(PDO $pdo, int $userId): int
 {
@@ -201,7 +199,7 @@ try {
 
     // 10. Removing a device ends its grace.
     $graceD = $service->create($desktop, $request);
-    (new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), new AuditLogger($pdo), new UnlockGraceRepository($pdo)))->remove($laptop, $request, $desktop->deviceId);
+    (new DeviceLifecycleService($pdo, new QuickUnlockRepository($pdo), new AuditLogger($pdo), new UnlockGraceRepository($pdo)))->remove($laptop, $request, $desktop->deviceId, new RecentAuthGuard(config()));
     unavailable(fn() => $service->redeem($desktop, $request, $graceD['grace_id']), 'grace after device removal');
 
     // 11. Disabled by configuration: every endpoint answers unavailable.
