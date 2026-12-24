@@ -1299,7 +1299,7 @@ paths:
     post:
       tags: [Profile]
       summary: Request email change (password users only)
-      description: Requires recent interactive authentication and a password credential. Rate limited.
+      description: Requires recent interactive authentication and a password credential. The request is saved before the verification code is sent. Rate limited.
       parameters:
         - $ref: '#/components/parameters/XCsrfToken'
       requestBody:
@@ -1323,6 +1323,8 @@ paths:
           $ref: '#/components/responses/ConflictError'
         '422':
           $ref: '#/components/responses/ValidationError'
+        '500':
+          description: Verification email delivery failed. The failed request is cancelled and can be retried.
 
   /me/email-change/verify:
     post:

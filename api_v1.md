@@ -604,8 +604,10 @@ Request:
 Rules:
 - Allowed only when a password credential exists.
 - Requires recent interactive authentication. A stale session returns `403 RECENT_AUTH_REQUIRED`.
-- Sends verification code to `new_email`.
-- Does not update email yet.
+- Sends a verification code to `new_email` after committing the pending request.
+  The account email changes only after verification.
+- A delivery failure returns `500 INTERNAL_ERROR` and cancels that request. The
+  client can retry without invalidating earlier pending requests.
 - Rate limited.
 
 Response `202`:

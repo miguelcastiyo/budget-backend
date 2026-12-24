@@ -10,10 +10,12 @@ if (getenv('BACKEND_E2E_TEST') !== '1' || !preg_match('/^mysql:.*(?:^|;)dbname=b
 }
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/support/SoftwareAuthenticator.php';
-if (($argv[1] ?? '') === 'request-reset-inline') {
-    $body = stream_get_contents(STDIN);
-    $request = new App\Http\Request('POST', '/api/v1/auth/password-reset/request', $body, [], [], [], [], []);
-    echo App\Core\App::serve($request)->status;
+if (($argv[1] ?? '') === 'request-mail') {
+    $input = json_decode(stream_get_contents(STDIN), true, flags: JSON_THROW_ON_ERROR);
+    $body = json_encode($input['payload'], JSON_THROW_ON_ERROR);
+    $request = new App\Http\Request('POST', $input['path'], $body, [], $input['cookies'], [], [], $input['headers']);
+    $response = App\Core\App::serve($request);
+    echo json_encode([$response->status, json_decode($response->body, true, flags: JSON_THROW_ON_ERROR)], JSON_THROW_ON_ERROR);
     exit;
 }
 if (($argv[1] ?? '') === 'confirm-reset') {
@@ -143,6 +145,68 @@ function runPasswordResetDelivery(int $expectedExit = 0, array $environment = []
     fclose($pipes[1]);
     check(proc_close($process) === $expectedExit, 'unexpected password reset worker exit status: ' . $output);
     return json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+}
+
+function requestMailInWorker(
+    string $path,
+    array $payload,
+    array $cookies,
+    array $headers,
+    array $environment,
+    ?Closure $whileMailBlocked = null
+): array {
+    global $tmp;
+    $mailFile = null;
+    $worker = null;
+    try {
+        if ($whileMailBlocked !== null) {
+            $mailFile = fopen($tmp . '/mail.log', 'a');
+            check(is_resource($mailFile) && flock($mailFile, LOCK_EX), 'could not block test mail delivery');
+        }
+        $path = '/api/v1' . $path;
+        $worker = proc_open(
+            [PHP_BINARY, __FILE__, 'request-mail'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR],
+            $pipes,
+            null,
+            $environment + getenv()
+        );
+        check(is_resource($worker), 'could not start mail request worker');
+        fwrite($pipes[0], json_encode(compact('path', 'payload', 'cookies', 'headers'), JSON_THROW_ON_ERROR));
+        fclose($pipes[0]);
+        $whileMailBlocked?->__invoke($worker);
+    } finally {
+        if (is_resource($mailFile)) {
+            flock($mailFile, LOCK_UN);
+            fclose($mailFile);
+        }
+        if (is_resource($worker)) {
+            $output = stream_get_contents($pipes[1]);
+            fclose($pipes[1]);
+            proc_close($worker);
+        }
+    }
+    return json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+}
+
+function assertAccountUnlockedDuringMail(PDO $pdo, int $userId, PDOStatement $committed, array $params, $worker): void {
+    $visible = false;
+    for ($i = 0; $i < 100 && !$visible; $i++) {
+        $committed->execute($params);
+        $visible = $committed->fetchColumn() !== false;
+        if (!$visible) {
+            usleep(50000);
+        }
+    }
+    check($visible && proc_get_status($worker)['running'], 'request must commit while mail delivery is blocked');
+    $pdo->beginTransaction();
+    try {
+        $accountLock = $pdo->prepare('SELECT 1 FROM users WHERE id = ? FOR UPDATE NOWAIT');
+        $accountLock->execute([$userId]);
+        check((int) $accountLock->fetchColumn() === 1, 'could not lock the account while mail delivery is blocked');
+    } finally {
+        $pdo->rollBack();
+    }
 }
 
 try {
@@ -580,48 +644,16 @@ try {
     echo "HTTP passkeys passed\n";
 
     // Inline compatibility mode releases the account lock even if the mailer stalls.
-    $mailFile = fopen($tmp . '/mail.log', 'a');
-    check(is_resource($mailFile) && flock($mailFile, LOCK_EX), 'could not block mail delivery for the lock test');
-    $inlineProcess = null;
-    try {
-        $inlineProcess = proc_open(
-            [PHP_BINARY, __FILE__, 'request-reset-inline'],
-            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR],
-            $inlinePipes,
-            null,
-            ['PASSWORD_RESET_DELIVERY_KEY' => ''] + getenv()
-        );
-        check(is_resource($inlineProcess), 'could not start the inline password reset request');
-        fwrite($inlinePipes[0], json_encode(['email' => $ownerEmail], JSON_THROW_ON_ERROR));
-        fclose($inlinePipes[0]);
-        $committed = $pdo->prepare('SELECT 1 FROM password_reset_requests WHERE user_id = ? AND delivery_after IS NULL');
-        $visible = false;
-        for ($i = 0; $i < 100 && !$visible; $i++) {
-            $committed->execute([$ownerId]);
-            $visible = $committed->fetchColumn() !== false;
-            if (!$visible) {
-                usleep(50000);
-            }
-        }
-        check($visible && proc_get_status($inlineProcess)['running'], 'reset request must commit while email delivery is blocked');
-        $pdo->beginTransaction();
-        $accountLock = $pdo->prepare('SELECT 1 FROM users WHERE id = ? FOR UPDATE NOWAIT');
-        try {
-            $accountLock->execute([$ownerId]);
-            check((int) $accountLock->fetchColumn() === 1, 'could not lock the account while mail delivery is blocked');
-        } finally {
-            $pdo->rollBack();
-        }
-    } finally {
-        flock($mailFile, LOCK_UN);
-        fclose($mailFile);
-        if (is_resource($inlineProcess)) {
-            $inlineStatus = trim(stream_get_contents($inlinePipes[1]));
-            fclose($inlinePipes[1]);
-            proc_close($inlineProcess);
-        }
-    }
-    check($inlineStatus === '202', 'inline password reset was not accepted');
+    $committedReset = $pdo->prepare('SELECT 1 FROM password_reset_requests WHERE user_id = ? AND delivery_after IS NULL');
+    $inlineReset = requestMailInWorker(
+        '/auth/password-reset/request',
+        ['email' => $ownerEmail],
+        [],
+        [],
+        ['PASSWORD_RESET_DELIVERY_KEY' => ''],
+        static fn($worker) => assertAccountUnlockedDuringMail($pdo, $ownerId, $committedReset, [$ownerId], $worker)
+    );
+    expectStatus($inlineReset, 202, 'inline password reset');
     mailedToken($ownerEmail, '#/password-reset/([^\s]+)#');
 
     // 6. Password reset: request, confirm, old password stops working.
@@ -686,14 +718,41 @@ try {
     check(($staleRequest[1]['error']['code'] ?? '') === 'RECENT_AUTH_REQUIRED', 'email change request did not require reauthentication');
 
     $reauthenticate = ['method' => 'password', 'password' => $resetPassword];
-    expectStatus(request('POST', '/auth/sessions/reauth', $reauthenticate, $resetCookie, $resetCsrf), 200, 'reauthenticate to request email change');
+    $emailChangeReauth = request('POST', '/auth/sessions/reauth', $reauthenticate, $resetCookie, $resetCsrf);
+    expectStatus($emailChangeReauth, 200, 'reauthenticate to request email change');
+    check(preg_match('/^Set-Cookie:\s*sid_recent=([^;]+);/mi', $emailChangeReauth[3], $recentCookie) === 1, 'email change is missing recent-auth proof');
+    $emailChangeCookies = ['sid' => substr($resetCookie, strlen('sid=')), 'sid_recent' => $recentCookie[1]];
+    $emailChangeHeaders = ['Origin' => 'http://localhost:3000', 'X-CSRF-Token' => $resetCsrf, 'Content-Type' => 'application/json'];
     expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'issue a reset link to the old email');
     check(runPasswordResetDelivery()['sent'] === 1, 'worker did not deliver the old email reset link');
     $oldEmailReset = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
     $priorEmail = 'pending-' . $suffix . '@example.test';
-    $priorRequest = request('POST', '/me/email-change/request', ['new_email' => $priorEmail], $resetCookie, $resetCsrf);
+    $committedChange = $pdo->prepare("SELECT status FROM email_change_requests WHERE user_id = ? AND new_email = ?");
+    $priorRequest = requestMailInWorker(
+        '/me/email-change/request',
+        ['new_email' => $priorEmail],
+        $emailChangeCookies,
+        $emailChangeHeaders,
+        [],
+        static fn($worker) => assertAccountUnlockedDuringMail($pdo, (int) $inviteeId, $committedChange, [$inviteeId, $priorEmail], $worker)
+    );
     expectStatus($priorRequest, 202, 'first email change request');
     $priorCode = mailedToken($priorEmail, '/^(\d{6})$/m');
+
+    $failedRequest = requestMailInWorker(
+        '/me/email-change/request',
+        $emailChange,
+        $emailChangeCookies,
+        $emailChangeHeaders,
+        ['MAIL_LOG_PATH' => $tmp . '/mail.log/invalid']
+    );
+    expectStatus($failedRequest, 500, 'email change when delivery fails');
+    check(($failedRequest[1]['error']['message'] ?? '') === 'Could not send the verification email. Try again.', 'email change delivery error must be safe to display');
+    $committedChange->execute([$inviteeId, $newEmail]);
+    check($committedChange->fetchColumn() === 'cancelled', 'undelivered email change request should be cancelled');
+    $committedChange->execute([$inviteeId, $priorEmail]);
+    check($committedChange->fetchColumn() === 'verification_pending', 'delivery failure cancelled an earlier email change request');
+
     $emailRequested = request('POST', '/me/email-change/request', $emailChange, $resetCookie, $resetCsrf);
     expectStatus($emailRequested, 202, 'email change request');
     $verification = [

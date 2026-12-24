@@ -207,16 +207,6 @@ final class ProfileController
                 ':expires_at' => $expiresAt,
             ]);
 
-            $subject = 'Verify your updated email';
-            $text = implode(PHP_EOL, [
-                'Use this verification code to confirm your new email:',
-                '',
-                $verificationCode,
-                '',
-                'This code expires in ' . $ttlMinutes . ' minutes.',
-            ]);
-            $this->mailer->send($newEmail, $subject, $text);
-
             $this->audit->record(
                 $request,
                 $ctx->userId(),
@@ -237,6 +227,24 @@ final class ProfileController
                 $this->pdo->rollBack();
             }
             throw $e;
+        }
+
+        $text = implode(PHP_EOL, [
+            'Use this verification code to confirm your new email:',
+            '',
+            $verificationCode,
+            '',
+            'This code expires in ' . $ttlMinutes . ' minutes.',
+        ]);
+        try {
+            $this->mailer->send($newEmail, 'Verify your updated email', $text);
+        } catch (HttpException) {
+            $cancel = $this->pdo->prepare(
+                "UPDATE email_change_requests SET status = 'cancelled'
+                 WHERE request_id = :request_id AND user_id = :user_id AND status = 'verification_pending'"
+            );
+            $cancel->execute([':request_id' => $requestId, ':user_id' => $ctx->userId()]);
+            throw new HttpException(500, 'INTERNAL_ERROR', 'Could not send the verification email. Try again.');
         }
 
         return Response::json([
