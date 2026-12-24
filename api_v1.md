@@ -101,7 +101,7 @@ The visible envelope metadata is limited to the opaque `vault_id` and `record_id
 
 Updates require `expected_revision` and an envelope revision exactly one higher. Single and batch writes use the same per-record conflict rules. A stale update or delete returns `ENCRYPTED_RECORD_REVISION_CONFLICT` with `current_revision` in the error details. A nonmatching write against a deleted record returns `ENCRYPTED_RECORD_TOMBSTONED`. Exact per-record retries return the recorded result without advancing its revision or sync sequence. Deletes retain sync-visible tombstones, and record IDs are never reusable. Sync uses `after` plus bounded cursor pagination and is compacted: each record changed after the cursor is returned once at its latest revision. Omitted/zero `after` returns a snapshot of live records for a client starting from empty state (tombstones omitted from that first page); clients must replace, not merge, local state when syncing from `0`. On the final page `next_cursor` advances to the account's current sequence.
 
-Retry a batch with the same `idempotency_key` and the original payload, including the original encrypted envelopes, per-record mutation keys, and mutation order. While the replay row is retained, a matching retry returns its stored records with `idempotent: true`. A different payload for the same key returns HTTP 409 with `ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT`. Stored results from before request fingerprinting return the same conflict because the original request cannot be verified. After either conflict, sync to check the current state before submitting a new batch.
+Batch idempotency keys are case-sensitive. Send `creates`, `updates`, and `tombstones` as JSON arrays, using `[]` for any empty list. Retry a batch with the same `idempotency_key` and the original payload, including the original encrypted envelopes, per-record mutation keys, and mutation order. While the replay row is retained, a matching retry returns its stored records with `idempotent: true`. A different payload for the same key returns HTTP 409 with `ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT`. Stored results from before request fingerprinting return the same conflict because the original request cannot be verified. After either conflict, sync to check the current state before submitting a new batch.
 
 ### Goals
 - Invite-only access, no public sign-up.
@@ -647,7 +647,7 @@ Authenticated, recently reauthenticated sessions may use:
 - `POST` / `DELETE /me/auth-methods/google`
 - `POST` / `PATCH` / `DELETE /me/auth-methods/password`
 
-Connecting Google verifies its provider subject and never auto-links or changes the Budget profile email. A method cannot be removed when it is the account's last usable method. Successful method changes keep the current session and revoke other sessions. Adding, changing, or removing a password also cancels pending reset links.
+Connecting Google verifies its provider subject and never auto-links or changes the Budget profile email. A method cannot be removed when it is the account's last usable method. Successful method changes keep the current session and revoke other sessions. Connecting an already linked Google identity returns the existing methods and keeps all sessions active. Adding, changing, or removing a password also cancels pending reset links.
 
 Response `200` contains the updated `methods` array with the same shape as
 `GET /me/auth-methods`.

@@ -205,6 +205,8 @@ switch.
 
 1. Apply `20261222_harden_session_authentication.sql` before deploying the PHP
    code. The migration keeps existing session credentials and expiry dates.
+   If it was interrupted before recording completion, rerun
+   `php scripts/migrate.php` to apply its remaining schema changes.
 2. Set `SESSION_WEB_ALLOWED_ORIGINS` to the exact browser application origins,
    including the scheme and any non-default port. Configure local origins
    separately from production. Confirm that the proxy preserves the browser

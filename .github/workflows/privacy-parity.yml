@@ -49,6 +49,15 @@ jobs:
           actual="$(mysql --host=127.0.0.1 --port=3307 --user=parity -N -e "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'budget_privacy_parity_test' AND TABLE_TYPE = 'BASE TABLE'")"
           echo "Parity schema: ${actual} tables (schema.sql defines ${expected})"
           test "${actual}" = "${expected}"
+      - name: Test interrupted migration recovery
+        env:
+          MYSQL_PWD: parity_root_test_only
+          DB_DSN: mysql:host=127.0.0.1;port=3307;dbname=budget_migration_recovery_test;charset=utf8mb4
+          DB_USER: root
+          DB_PASS: parity_root_test_only
+        run: |
+          mysql --host=127.0.0.1 --port=3307 --user=root -e 'CREATE DATABASE budget_migration_recovery_test'
+          php scripts/test_migration_recovery.php
       - name: Check parity fixtures
         run: |
           php scripts/generate_privacy_parity_fixtures.php --write

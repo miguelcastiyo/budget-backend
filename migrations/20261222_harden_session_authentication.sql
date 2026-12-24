@@ -1,8 +1,20 @@
-ALTER TABLE user_sessions
-  ADD COLUMN recent_auth_token_hash CHAR(64) NULL AFTER last_authenticated_at,
-  ADD COLUMN recent_auth_expires_at DATETIME NULL AFTER recent_auth_token_hash;
+-- Each DDL statement commits separately. Add only the columns missing on retry.
+SET @session_columns = (
+  SELECT CONCAT_WS(', ',
+    IF(COUNT(CASE WHEN COLUMN_NAME = 'recent_auth_token_hash' THEN 1 END) = 0,
+      'ADD COLUMN recent_auth_token_hash CHAR(64) NULL AFTER last_authenticated_at', NULL),
+    IF(COUNT(CASE WHEN COLUMN_NAME = 'recent_auth_expires_at' THEN 1 END) = 0,
+      'ADD COLUMN recent_auth_expires_at DATETIME NULL AFTER recent_auth_token_hash', NULL)
+  )
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_sessions'
+);
+SET @session_alter = IF(@session_columns = '', 'DO 0', CONCAT('ALTER TABLE user_sessions ', @session_columns));
+PREPARE session_alter FROM @session_alter;
+EXECUTE session_alter;
+DEALLOCATE PREPARE session_alter;
 
-CREATE TABLE google_session_challenges (
+CREATE TABLE IF NOT EXISTS google_session_challenges (
   challenge_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   nonce_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
   session_id VARCHAR(64) NULL,

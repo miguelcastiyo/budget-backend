@@ -917,7 +917,7 @@ paths:
     post:
       tags: [Profile]
       summary: Connect Google sign-in
-      description: Requires recent authentication. The verified Google subject is linked only to the current Budget account; provider email need not match the account email.
+      description: Requires recent authentication. The verified Google subject is linked only to the current Budget account. The provider email may differ from the account email. Connecting an already linked identity keeps other sessions active.
       parameters: [{ $ref: '#/components/parameters/XCsrfToken' }]
       requestBody: { required: true, content: { application/json: { schema: { $ref: '#/components/schemas/GoogleAuthMethodRequest' } } } }
       responses:
@@ -1067,6 +1067,7 @@ paths:
                   minLength: 12
                   maxLength: 128
                   pattern: '^[A-Za-z0-9_-]+$'
+                  description: Case-sensitive key for retrying this batch.
                 creates:
                   type: array
                   items:

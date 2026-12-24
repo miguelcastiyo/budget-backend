@@ -266,6 +266,30 @@ try {
     check($identities->findForUserAndProvider($passwordUser, 'google') === false, 'Google identity conflict attached to another account');
     check((int) $identities->findByProviderSubject('google', $subject)['user_id'] === $dedicatedUser, 'Google identity conflict changed the original link');
 
+    $connectSubject = "sub-connect-{$suffix}";
+    $sessionRequest = new Request('GET', '/', '', [], [], [], [], []);
+    $acting = $issuer->create($passwordUser, 'native', $sessionRequest);
+    $linkRequest = new Request('POST', '/api/v1/me/auth-methods/google', json_encode([
+        'google_id_token' => googleToken($signingKey, $connectSubject, $changedEmail),
+    ], JSON_THROW_ON_ERROR), [], [], [], [], [
+        'Authorization' => 'Session ' . $acting['token'],
+        'X-Recent-Auth-Token' => $acting['recent_auth']['token'],
+    ]);
+    $revoked = $pdo->prepare('SELECT revoked_at IS NOT NULL FROM user_sessions WHERE session_id = ?');
+    $otherSession = $issuer->create($passwordUser, 'native', $sessionRequest);
+    $linkedResponse = App\Core\App::serve($linkRequest);
+    check($linkedResponse->status === 200, 'linking Google failed');
+    $revoked->execute([$otherSession['session_id']]);
+    check((int) $revoked->fetchColumn() === 1, 'a new Google link should revoke other sessions');
+    $otherSession = $issuer->create($passwordUser, 'native', $sessionRequest);
+    $retryResponse = App\Core\App::serve($linkRequest);
+    check($retryResponse->status === 200 && $retryResponse->body === $linkedResponse->body, 'retrying the same Google link changed the response');
+    $revoked->execute([$otherSession['session_id']]);
+    check((int) $revoked->fetchColumn() === 0, 'retrying the same Google link revoked another session');
+    $linkEvents = $pdo->prepare("SELECT COUNT(*) FROM audit_logs WHERE actor_user_id = ? AND action = 'auth_method.connected'");
+    $linkEvents->execute([$passwordUser]);
+    check((int) $linkEvents->fetchColumn() === 1, 'retrying the same Google link recorded a duplicate audit event');
+
     // An invitation's final transition must reject an expired or revoked row.
     foreach ([
         'expired' => 'expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)',

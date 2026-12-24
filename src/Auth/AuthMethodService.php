@@ -43,15 +43,16 @@ final class AuthMethodService
         return (int) $stmt->fetchColumn();
     }
 
-    public function connectGoogle(int $userId, string $subject, string $email, bool $emailVerified): void
+    public function connectGoogle(int $userId, string $subject, string $email, bool $emailVerified): bool
     {
-        $this->mutate($userId, function () use ($userId, $subject, $email, $emailVerified): void {
+        return $this->mutate($userId, function () use ($userId, $subject, $email, $emailVerified): bool {
             $current = $this->identities->findForUserAndProvider($userId, 'google');
             if ($current) {
-                if ((string) $current['provider_subject'] === $subject) return;
+                if ((string) $current['provider_subject'] === $subject) return false;
                 throw new HttpException(409, 'GOOGLE_METHOD_ALREADY_CONNECTED', 'A different Google account is already connected.');
             }
             $this->identities->createGoogle($userId, $subject, $email, $emailVerified);
+            return true;
         });
     }
 
@@ -92,12 +93,12 @@ final class AuthMethodService
         });
     }
 
-    private function mutate(int $userId, callable $operation): void
+    private function mutate(int $userId, callable $operation): mixed
     {
         $transaction = new SessionTransaction($this->pdo);
-        $transaction->run(function () use ($transaction, $userId, $operation): void {
+        return $transaction->run(function () use ($transaction, $userId, $operation): mixed {
             $transaction->lockAccount($userId);
-            $operation();
+            return $operation();
         });
     }
 

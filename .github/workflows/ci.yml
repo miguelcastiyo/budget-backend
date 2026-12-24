@@ -60,6 +60,16 @@ jobs:
           mysql --host=127.0.0.1 --user=root budget_backend_e2e_test < schema.sql
           php scripts/test_http_e2e.php
 
+      - name: Test interrupted migration recovery
+        env:
+          MYSQL_PWD: e2e_root_test_only
+          DB_DSN: mysql:host=127.0.0.1;port=3306;dbname=budget_migration_recovery_test;charset=utf8mb4
+          DB_USER: root
+          DB_PASS: e2e_root_test_only
+        run: |
+          mysql --host=127.0.0.1 --user=root -e 'CREATE DATABASE budget_migration_recovery_test'
+          php scripts/test_migration_recovery.php
+
       - name: Run session and credential database regressions
         env:
           MYSQL_PWD: e2e_root_test_only

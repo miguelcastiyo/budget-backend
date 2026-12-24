@@ -400,22 +400,26 @@ final class ProfileController
             fn() => $this->methods->removeExternalProvider($ctx->userId(), 'google'));
     }
 
-    /** @param array<string,string> $metadata */
+    /**
+     * @param array<string,string> $metadata
+     * @param callable $mutation Returns false when the method was already linked.
+     */
     private function completeMethodMutation(Request $request, AuthContext $ctx, string $event, array $metadata, callable $mutation): Response
     {
         return (new SessionTransaction($this->pdo))->withRecentAuth($ctx, $this->recentAuth, function () use ($request, $ctx, $event, $metadata, $mutation): Response {
-            $mutation();
-            $revoke = $this->pdo->prepare('UPDATE user_sessions SET revoked_at = UTC_TIMESTAMP() WHERE user_id = :user_id AND session_id <> :session_id AND revoked_at IS NULL');
-            $revoke->execute([':user_id' => $ctx->userId(), ':session_id' => $ctx->sessionId]);
-            $this->audit->record(
-                $request,
-                $ctx->userId(),
-                $ctx->authType,
-                $event,
-                'user',
-                (string) $ctx->userId(),
-                $metadata
-            );
+            if ($mutation() !== false) {
+                $revoke = $this->pdo->prepare('UPDATE user_sessions SET revoked_at = UTC_TIMESTAMP() WHERE user_id = :user_id AND session_id <> :session_id AND revoked_at IS NULL');
+                $revoke->execute([':user_id' => $ctx->userId(), ':session_id' => $ctx->sessionId]);
+                $this->audit->record(
+                    $request,
+                    $ctx->userId(),
+                    $ctx->authType,
+                    $event,
+                    'user',
+                    (string) $ctx->userId(),
+                    $metadata
+                );
+            }
             return Response::json(['methods' => array_map(static fn(\App\Auth\AuthMethod $method): array => $method->toApi(), $this->methods->listForUser($ctx->userId()))]);
         });
     }

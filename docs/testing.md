@@ -83,6 +83,14 @@ The encrypted-record checks use URL-encoded legacy IDs for reads, updates, and
 deletes. A concurrent single update and batch update for the same account
 must both commit and appear in sync with consecutive sequence numbers.
 
+### Migration recovery
+
+Run `php scripts/test_migration_recovery.php` with `DB_DSN` pointing to an
+empty `budget_migration_recovery_test` database. The test bootstraps it,
+simulates an interrupted session migration, and checks that a retry preserves
+the existing session proof and batch replay data. The MySQL CI and manual
+MariaDB parity workflows each run it in a dedicated database.
+
 When dependencies change, verify the HTTP fields the client relies on for the
 affected journey. Quick Unlock's HTTP test checks that an active credential
 and its pending replacement each get the correct stored PRF input under

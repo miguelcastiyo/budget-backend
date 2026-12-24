@@ -463,6 +463,19 @@ try {
     expectStatus($batchConflict, 409, 'batch key reused with a different payload');
     check(($batchConflict[1]['error']['code'] ?? '') === 'ENCRYPTED_BATCH_IDEMPOTENCY_CONFLICT', 'unexpected batch key conflict code');
 
+    $caseBatch = array_replace($batch, ['idempotency_key' => strtoupper($batch['idempotency_key']), 'creates' => []]);
+    expectStatus(request('POST', '/me/encrypted-records/batch', $caseBatch, $cookie, $csrf), 200, 'batch key differing only by case');
+    check(request('POST', '/me/encrypted-records/batch', $caseBatch, $cookie, $csrf)[1]['idempotent'] === true, 'case-sensitive batch key did not replay');
+    foreach (['creates', 'updates', 'tombstones'] as $field) {
+        $invalidBatch = array_replace($caseBatch, [
+            'idempotency_key' => 'batch_object_' . $field . '_' . $suffix,
+            $field => $field === 'creates' ? (object) $batch['creates'] : new stdClass(),
+        ]);
+        $invalidList = request('POST', '/me/encrypted-records/batch', $invalidBatch, $cookie, $csrf);
+        expectStatus($invalidList, 422, 'JSON object used as a batch list');
+        check(($invalidList[1]['error']['code'] ?? '') === 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'wrong error for a non-list batch field');
+    }
+
     $singleUpdate = [
         'envelope' => array_replace($envelope, ['record_revision' => 2]),
         'expected_revision' => 1,

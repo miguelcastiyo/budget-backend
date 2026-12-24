@@ -110,13 +110,13 @@ final class EncryptedRecordService
         $batchKey = $this->mutationId($payload['idempotency_key'] ?? null);
         $operations = ['creates' => 'create', 'updates' => 'update', 'tombstones' => 'delete'];
         foreach (array_keys($operations) as $key) {
-            if (!is_array($payload[$key] ?? null)) {
+            if (!is_array($payload[$key] ?? null) || !array_is_list($payload[$key])) {
                 throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
             }
-            $payload[$key] = array_values($payload[$key]);
         }
+        $payload = $this->orderBatchObjectKeys($payload);
         try {
-            $requestDigest = hash('sha256', json_encode($this->orderBatchObjectKeys($payload), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+            $requestDigest = hash('sha256', json_encode($payload, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
         } catch (\JsonException) {
             throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
         }
@@ -260,13 +260,14 @@ final class EncryptedRecordService
     }
 
     /** Object key order is immaterial. Mutation lists retain their original order. */
-    private function orderBatchObjectKeys(array $value): array
+    private function orderBatchObjectKeys(array|\stdClass $value): array
     {
+        $value = (array) $value;
         if (!array_is_list($value)) {
             ksort($value, SORT_STRING);
         }
         foreach ($value as $key => $member) {
-            if (is_array($member)) {
+            if (is_array($member) || $member instanceof \stdClass) {
                 $value[$key] = $this->orderBatchObjectKeys($member);
             }
         }
