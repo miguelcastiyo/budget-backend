@@ -760,8 +760,10 @@ Rate limit defaults are configured with `RATE_LIMIT_*` environment variables in 
 # Quick Unlock and device endpoints
 
 `PUT /api/v1/me/vault/passphrase` and `PUT /api/v1/me/vault/recovery` are
-session-only, recent-auth-protected wrapper replacement operations. They accept
-only opaque wrapper metadata; raw keys and secrets are never sent.
+session-only, recent-auth-protected wrapper replacement operations. Vault setup
+and replacement require each `wrapped_vault_key` to decode to exactly 40 bytes.
+Invalid input returns `422 VAULT_PAYLOAD_INVALID` before Vault metadata changes.
+Clients send opaque wrapper metadata and keep raw keys and secrets locally.
 
 Quick Unlock is an optional device-scoped wrapper around the existing Vault
 key. The following routes are session-only; registration options and
@@ -776,8 +778,10 @@ completion also require recent interactive authentication:
 
 The server verifies WebAuthn ceremonies and stores only public credential
 material, non-secret PRF input, device association, counters, and an opaque
-wrapped Vault key. PRF output, the derived Quick Unlock key, Vault key,
-passphrase, Recovery Code, and financial plaintext never cross the API.
+wrapped Vault key. A Quick Unlock wrapper supplied for registration or pending
+activation must decode to exactly 40 bytes. PRF output, the derived Quick Unlock
+key, Vault key, passphrase, Recovery Code, and financial plaintext never cross
+the API.
 
 Vault unlock grace lets a client reopen its Vault after a page reload (iOS
 discards backgrounded web apps) without repeating Quick Unlock, for a short

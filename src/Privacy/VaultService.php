@@ -128,8 +128,7 @@ final class VaultService
             $existing = $this->vaults->findByUser($auth->userId());
             if ($existing === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
             $recovery = is_array($payload['recovery_wrap'] ?? null) ? $payload['recovery_wrap'] : [];
-            $wrapped = $this->decodeBinary($recovery['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
-            if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
+            $wrapped = $this->validateRecoveryWrapper($recovery);
             $vault = $this->vaults->replaceRecoveryWrapper($auth->userId(), $wrapped);
             $this->unlockGrace?->deleteForUser($auth->userId());
             if ($request !== null) {
@@ -177,26 +176,29 @@ final class VaultService
         $passphrase = is_array($payload['passphrase_wrap'] ?? null) ? $payload['passphrase_wrap'] : [];
         $recovery = is_array($payload['recovery_wrap'] ?? null) ? $payload['recovery_wrap'] : [];
         $passphraseData = $this->validatePassphraseWrapper($passphrase);
-        $recoveryWrapped = $this->decodeBinary($recovery['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
-        if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) {
-            throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
-        }
-
         return [
             'crypto_profile_version' => VaultCryptoProfile::VERSION,
             ...$passphraseData,
             'recovery_wrap_algorithm' => VaultCryptoProfile::WRAP_ALGORITHM,
-            'recovery_wrapped_vault_key' => $recoveryWrapped,
+            'recovery_wrapped_vault_key' => $this->validateRecoveryWrapper($recovery),
         ];
     }
 
     private function validatePassphraseWrapper(array $passphrase): array
     {
-        $salt = $this->decodeBinary($passphrase['salt'] ?? null, 'salt', VaultCryptoProfile::SALT_BYTES, VaultCryptoProfile::SALT_BYTES);
-        $wrapped = $this->decodeBinary($passphrase['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
+        $salt = $this->decodeFixedLength($passphrase['salt'] ?? null, VaultCryptoProfile::SALT_BYTES);
+        $wrapped = $this->decodeFixedLength($passphrase['wrapped_vault_key'] ?? null, VaultCryptoProfile::WRAPPED_KEY_BYTES);
         $iterations = (int) ($passphrase['iterations'] ?? 0);
         if ($iterations < VaultCryptoProfile::KDF_ITERATIONS || $iterations > 5000000 || ($passphrase['kdf'] ?? null) !== VaultCryptoProfile::PASSPHRASE_KDF || ($passphrase['kdf_hash'] ?? null) !== VaultCryptoProfile::KDF_HASH || ($passphrase['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
         return ['passphrase_kdf' => VaultCryptoProfile::PASSPHRASE_KDF, 'passphrase_kdf_hash' => VaultCryptoProfile::KDF_HASH, 'passphrase_kdf_iterations' => $iterations, 'passphrase_wrap_algorithm' => VaultCryptoProfile::WRAP_ALGORITHM, 'passphrase_kdf_salt' => $salt, 'passphrase_wrapped_vault_key' => $wrapped];
+    }
+
+    private function validateRecoveryWrapper(array $recovery): string
+    {
+        if (($recovery['wrap_algorithm'] ?? null) !== VaultCryptoProfile::WRAP_ALGORITHM) {
+            throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
+        }
+        return $this->decodeFixedLength($recovery['wrapped_vault_key'] ?? null, VaultCryptoProfile::WRAPPED_KEY_BYTES);
     }
 
     /** @param array<string,mixed> $existing @param array<string,mixed> $data */
@@ -213,7 +215,7 @@ final class VaultService
             && hash_equals((string) $existing['recovery_wrapped_vault_key'], (string) $data['recovery_wrapped_vault_key']);
     }
 
-    private function decodeBinary(mixed $value, string $field, int $minBytes, int $maxBytes): string
+    private function decodeFixedLength(mixed $value, int $bytes): string
     {
         if (!is_string($value) || $value === '' || preg_match('/^[A-Za-z0-9_-]+$/', $value) !== 1) {
             throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
@@ -224,7 +226,7 @@ final class VaultService
             $padded .= str_repeat('=', 4 - $padding);
         }
         $decoded = base64_decode($padded, true);
-        if ($decoded === false || strlen($decoded) < $minBytes || strlen($decoded) > $maxBytes) {
+        if ($decoded === false || strlen($decoded) !== $bytes) {
             throw new HttpException(422, 'VAULT_PAYLOAD_INVALID', 'Vault payload is structurally invalid');
         }
         return $decoded;

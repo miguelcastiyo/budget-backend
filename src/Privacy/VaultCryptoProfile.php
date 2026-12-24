@@ -14,6 +14,8 @@ final class VaultCryptoProfile
     public const KDF_ITERATIONS = 600000;
     public const SALT_BYTES = 32;
     public const WRAP_ALGORITHM = 'AES-KW';
+    // AES-KW adds 8 bytes to the 32-byte Vault key.
+    public const WRAPPED_KEY_BYTES = 40;
     public const RECOVERY_SECRET_BYTES = 32;
 
     /** @return array<string, int|string> */

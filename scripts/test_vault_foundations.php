@@ -54,6 +54,14 @@ try {
         'passphrase_wrap' => ['kdf' => 'PBKDF2', 'kdf_hash' => 'SHA-256', 'iterations' => VaultCryptoProfile::KDF_ITERATIONS, 'salt' => b64url(str_repeat('s', 32)), 'wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('p', 40))],
         'recovery_wrap' => ['wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('r', 40))],
     ];
+    foreach ([39, 41] as $length) {
+        foreach (['passphrase_wrap', 'recovery_wrap'] as $field) {
+            $invalid = $payload;
+            $invalid[$field]['wrapped_vault_key'] = b64url(str_repeat('x', $length));
+            expectFailure(fn() => $service->initialize($auth, $invalid), 422, 'VAULT_PAYLOAD_INVALID');
+        }
+    }
+    expectFailure(fn() => $service->metadata($userId), 404, 'VAULT_NOT_INITIALIZED');
     $created = $service->initialize($auth, $payload, $request);
     if (!str_starts_with($created['vault_id'], 'vault_') || $created['passphrase']['salt'] !== $payload['passphrase_wrap']['salt']) throw new RuntimeException('created metadata is incorrect');
     $same = $service->initialize($auth, $payload);
@@ -70,6 +78,14 @@ try {
     expectFailure(fn() => $service->initialize(new AuthContext(['id' => $userId], 'system'), $payload), 403, 'RECENT_AUTH_REQUIRED');
     $metadata = $service->metadata($userId);
     if ($metadata['vault_id'] !== $created['vault_id'] || isset($metadata['recovery_secret'])) throw new RuntimeException('metadata leaked unsafe value');
+    foreach ([39, 41] as $length) {
+        $invalidWrapper = ['wrapped_vault_key' => b64url(str_repeat('x', $length))];
+        $invalidPassphrase = array_replace($payload['passphrase_wrap'], $invalidWrapper);
+        $invalidRecovery = array_replace($payload['recovery_wrap'], $invalidWrapper);
+        expectFailure(fn() => $service->replacePassphrase($auth, ['passphrase_wrap' => $invalidPassphrase]), 422, 'VAULT_PAYLOAD_INVALID');
+        expectFailure(fn() => $service->replaceRecovery($auth, ['recovery_wrap' => $invalidRecovery]), 422, 'VAULT_PAYLOAD_INVALID');
+    }
+    if ($service->metadata($userId) !== $metadata) throw new RuntimeException('rejected rotation replaced working Vault metadata');
     $rotatedPassphrase = $payload;
     $rotatedPassphrase['passphrase_wrap']['salt'] = b64url(str_repeat('t', 32));
     $rotatedPassphrase['passphrase_wrap']['wrapped_vault_key'] = b64url(str_repeat('q', 40));

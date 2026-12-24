@@ -361,6 +361,17 @@ try {
     expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $password], $cookie, $csrf), 200, 'reauthenticate for Quick Unlock registration');
     $quickAuthenticator = new SoftwareAuthenticator();
     $prfInput = b64url(random_bytes(32));
+    $invalidWrapper = b64url(random_bytes(41));
+    $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock registration options for invalid wrapper');
+    $invalidRegistration = request('POST', $quickBase . '/registration/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->register($quickOptions[1]),
+        'prf_input' => $prfInput,
+        'wrapped_vault_key' => $invalidWrapper,
+    ], $cookie, $csrf);
+    expectStatus($invalidRegistration, 422, 'reject an invalid Quick Unlock registration wrapper');
+    check(($invalidRegistration[1]['error']['code'] ?? null) === 'VALIDATION_ERROR', 'invalid registration wrapper was not rejected by validation');
     $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
     expectStatus($quickOptions, 200, 'Quick Unlock registration options');
     $quickRegistration = request('POST', $quickBase . '/registration/complete', [
@@ -375,7 +386,20 @@ try {
     expectStatus($quickStatus, 200, 'pending Quick Unlock status');
     check($quickStatus[1]['status'] === 'not_enrolled' && $quickStatus[1]['quick_unlock_id'] === null, 'pending Quick Unlock was reported as enrolled');
 
-    $wrapped = b64url(random_bytes(48));
+    $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock activation options for invalid wrapper');
+    $invalidActivation = request('POST', $quickBase . '/assertion/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->assert($quickOptions[1]),
+        'wrapped_vault_key' => $invalidWrapper,
+    ], $cookie, $csrf);
+    expectStatus($invalidActivation, 422, 'reject an invalid Quick Unlock activation wrapper');
+    check(($invalidActivation[1]['error']['code'] ?? null) === 'VALIDATION_ERROR', 'invalid activation wrapper was not rejected by validation');
+    $quickStatus = request('GET', $quickBase, null, $cookie);
+    expectStatus($quickStatus, 200, 'Quick Unlock status after rejected activation');
+    check($quickStatus[1]['status'] === 'not_enrolled', 'rejected activation enabled Quick Unlock');
+
+    $wrapped = b64url(random_bytes(40));
     $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
     expectStatus($quickOptions, 200, 'pending Quick Unlock assertion options');
     $activated = request('POST', $quickBase . '/assertion/complete', [
