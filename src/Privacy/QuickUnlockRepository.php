@@ -52,5 +52,4 @@ final class QuickUnlockRepository
         $statement->execute($params);
         return $statement->rowCount();
     }
-    public function findById(int $userId,string $id):?array { $s=$this->pdo->prepare('SELECT * FROM vault_quick_unlock_credentials WHERE user_id=:u AND quick_unlock_id=:q LIMIT 1');$s->execute([':u'=>$userId,':q'=>$id]);$r=$s->fetch();return is_array($r)?$r:null; }
 }

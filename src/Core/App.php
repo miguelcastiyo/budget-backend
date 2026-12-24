@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Core;
 
 use App\Auth\AuthService;
+use App\Auth\InvitationAcceptance;
 use App\Auth\InvitationRepository;
 use App\Auth\SessionIssuer;
 use App\Auth\GoogleTokenVerifier;
@@ -161,15 +162,16 @@ final class App
         $authMethods = new AuthMethodService($pdo, $authIdentities, $passwordCredentials, $structuredLogger);
         $invitations = new InvitationRepository($pdo);
         $sessionIssuer = new SessionIssuer($pdo, $config);
-        $invitationController = new InvitationController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $invitations, $sessionIssuer);
+        $invitationAcceptance = new InvitationAcceptance($pdo, $invitations, $passwordCredentials, $authIdentities, $auditLogger, $sessionIssuer);
+        $invitationController = new InvitationController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $invitationAcceptance, $invitations, $sessionIssuer);
         $recentAuth = new \App\Privacy\RecentAuthGuard($config);
         $webAuthnRelyingParty = new WebAuthnRelyingParty($config);
         $passkeyService = new PasskeyService($pdo, $config, new PasskeyRepository($pdo), $webAuthnRelyingParty, $recentAuth, $sessionIssuer, $auditLogger);
         $passkeyController = new PasskeyController($auth, $passkeyService);
-        $sessionController = new SessionController($pdo, $auth, $googleTokenVerifier, $auditLogger, $authIdentities, $passwordCredentials, $invitations, $sessionIssuer, $passkeyService);
+        $sessionController = new SessionController($pdo, $auth, $googleTokenVerifier, $auditLogger, $authIdentities, $passwordCredentials, $invitationAcceptance, $sessionIssuer, $passkeyService);
         $passwordResetController = new PasswordResetController($pdo, $mailer, $config, $auditLogger, $passwordCredentials);
         $auditLogController = new AuditLogController($pdo, $auth);
-        $profileController = new ProfileController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $authIdentities, $passwordCredentials, $authMethods, $recentAuth);
+        $profileController = new ProfileController($pdo, $auth, $googleTokenVerifier, $mailer, $config, $auditLogger, $passwordCredentials, $authMethods, $recentAuth);
         $financialStates = new FinancialPrivacyStateService($pdo);
         $vaultRepository = new VaultRepository($pdo);
         $privacyStatusController = new PrivacyStatusController($auth, $financialStates);

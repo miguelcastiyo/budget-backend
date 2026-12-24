@@ -335,6 +335,8 @@ Rules:
 
 Response `201`: same shape as password accept. The current sign-in method is
 available through `GET /me/auth-methods`.
+Both acceptance routes return `409 CONFLICT` if an account already exists for
+the invited email. The conflicting request leaves the invite pending.
 
 ### 3.4 Sign In
 `POST /auth/sessions/password`

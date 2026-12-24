@@ -8,7 +8,6 @@ use App\Auth\AuthContext;
 use App\Auth\SessionTransaction;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
-use App\Auth\AuthIdentityRepository;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\AuthMethodService;
 use App\Auth\PasswordPolicy;
@@ -33,7 +32,6 @@ final class ProfileController
         private readonly Mailer $mailer,
         private readonly Config $config,
         private readonly AuditLogger $audit,
-        private readonly AuthIdentityRepository $identities,
         private readonly PasswordCredentialRepository $passwords,
         private readonly AuthMethodService $methods,
         private readonly RecentAuthGuard $recentAuth
@@ -43,7 +41,7 @@ final class ProfileController
     public function getMe(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request);
-        return Response::json($this->profileFromAuth($ctx->user));
+        return Response::json($this->profileFromRow($ctx->user));
     }
 
     public function getAuthMethods(Request $request): Response
@@ -443,7 +441,7 @@ final class ProfileController
     }
 
     /** @param array<string,mixed> $user */
-    private function profileFromAuth(array $user): array
+    private function profileFromRow(array $user): array
     {
         $userId = (int) $user['id'];
         $displayName = (string) $user['display_name'];
@@ -474,17 +472,7 @@ final class ProfileController
             throw new HttpException(404, 'NOT_FOUND', 'User not found');
         }
 
-        return [
-            'id' => (string) $row['id'],
-            'email' => (string) $row['email'],
-            'display_name' => (string) $row['display_name'],
-            'role' => (string) $row['role'],
-            'avatar_url' => $row['avatar_url'] !== null ? (string) $row['avatar_url'] : null,
-            'email_verified' => (bool) $row['email_verified'],
-            'created_at' => (string) $row['created_at'],
-            'onboarding_complete' => UserProfileRules::isOnboardingComplete((string) $row['display_name']),
-            'user_preferences' => UserProfileRules::normalizePreferences($row['user_preferences'] ?? null),
-        ];
+        return $this->profileFromRow($row);
     }
 
     /** @return array<string,mixed> */
@@ -575,8 +563,4 @@ final class ProfileController
         }
     }
 
-    private function fmt(string $value): string
-    {
-        return number_format((float) $value, 2, '.', '');
-    }
 }

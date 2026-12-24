@@ -7,7 +7,7 @@ namespace App\Controllers;
 use App\Auth\AuthIdentityRepository;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
-use App\Auth\InvitationRepository;
+use App\Auth\InvitationAcceptance;
 use App\Auth\PasskeyService;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\SessionIssuer;
@@ -28,7 +28,7 @@ final class SessionController
         private readonly AuditLogger $audit,
         private readonly AuthIdentityRepository $identities,
         private readonly PasswordCredentialRepository $passwords,
-        private readonly InvitationRepository $invitations,
+        private readonly InvitationAcceptance $invitationAcceptance,
         private readonly SessionIssuer $sessions,
         private readonly ?PasskeyService $passkeys = null
     ) {
@@ -135,60 +135,7 @@ final class SessionController
             throw new HttpException(401, 'UNAUTHENTICATED', 'User must be invited before signing in');
         }
 
-        $email = strtolower((string) $googleIdentity['email']);
-        $this->pdo->beginTransaction();
-        try {
-            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
-            if (strtolower((string) $invitation['email']) !== $email) {
-                throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
-            }
-
-            // An existing account must sign in and link Google from settings.
-            $existingByEmail = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-            $existingByEmail->execute([':email' => $email]);
-            if ($existingByEmail->fetch()) {
-                throw new HttpException(409, 'CONFLICT', 'An account already exists for this email');
-            }
-
-            $insertUser = $this->pdo->prepare(
-                'INSERT INTO users (email, display_name, avatar_url, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, :avatar_url, 1, :role, \'vault_setup_required\')'
-            );
-            $insertUser->execute([
-                ':email' => $email,
-                ':display_name' => (string) $invitation['invitee_name'],
-                ':avatar_url' => $googleAvatarUrl,
-                ':role' => (string) $invitation['role'],
-            ]);
-
-            $userId = (int) $this->pdo->lastInsertId();
-            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], $email, true);
-            $this->invitations->markAccepted((int) $invitation['id'], $userId);
-            $this->audit->record(
-                $request,
-                $userId,
-                'session',
-                'invitation.accepted',
-                'invitation',
-                (string) $invitation['invite_id'],
-                [
-                    'accepted_user_id' => (string) $userId,
-                    'email' => $email,
-                    'role' => (string) $invitation['role'],
-                    'auth_method' => 'google',
-                ]
-            );
-            $authTime = $this->sessions->googleChallenges()->authenticate($googleIdentity, $payload['challenge_id'] ?? null);
-            $session = $this->sessions->create($userId, $clientType, $request, $authTime, interactive: $authTime !== null);
-
-            $this->pdo->commit();
-
-            return $this->sessions->respond($userId, $session, $clientType, 201);
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        return $this->invitationAcceptance->accept($request, $inviteToken, null, $clientType, $googleIdentity, $payload['challenge_id'] ?? null);
     }
 
     public function googleOptions(Request $request): Response

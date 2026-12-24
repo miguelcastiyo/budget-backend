@@ -310,6 +310,11 @@ try {
     $badName = request('PATCH', '/me', ['display_name' => ['wrong type']], $cookie, $csrf);
     expectStatus($badName, 422, 'display names must be text');
     expectStatus(request('PATCH', '/me', ['display_name' => str_repeat('é', 121)], $cookie, $csrf), 422, 'display names over the storage limit');
+    $renamedProfile = request('PATCH', '/me', ['display_name' => 'Updated E2E User'], $cookie, $csrf);
+    expectStatus($renamedProfile, 200, 'update display name');
+    $savedProfile = request('GET', '/me', null, $cookie);
+    expectStatus($savedProfile, 200, 'read the updated profile');
+    check($renamedProfile[1] === $savedProfile[1] && $savedProfile[1]['display_name'] === 'Updated E2E User', 'profile update response differs from the saved account');
     echo "HTTP profile preferences passed\n";
 
     // 2. Vault setup, persistence, idempotent retry and conflicting retry.
@@ -613,6 +618,12 @@ try {
     expectStatus($listed, 200, 'invitation list');
     $listedInvite = array_values(array_filter($listed[1]['items'] ?? [], static fn (array $item): bool => $item['email'] === $inviteeEmail))[0] ?? [];
     check(($listedInvite['status'] ?? '') === 'accepted' && ($listedInvite['accepted_user_name'] ?? '') === 'Invitee', 'accepted invitation not listed as accepted');
+    expectStatus($invite($inviteeEmail), 201, 'create another invitation for the existing account');
+    $duplicateToken = mailedToken($inviteeEmail, '#/invite/([^\s]+)#');
+    $duplicate = request('POST', '/auth/invitations/accept-password', ['invite_token' => $duplicateToken, 'display_name' => 'Duplicate Invitee', 'password' => $inviteePassword]);
+    expectStatus($duplicate, 409, 'invite acceptance for an existing email');
+    check(($duplicate[1]['error']['code'] ?? '') === 'CONFLICT' && $duplicate[2] === '', 'duplicate invite acceptance issued a session or returned the wrong error');
+    expectStatus(request('GET', '/auth/invitations/preview?invite_token=' . rawurlencode($duplicateToken)), 200, 'duplicate invitation stays pending after the conflict');
     expectStatus(request('GET', '/auth/invitations', null, $accepted[2]), 403, 'member cannot list invitations');
     $revokedEmail = 'revoked-' . $suffix . '@example.test';
     $toRevoke = $invite($revokedEmail);

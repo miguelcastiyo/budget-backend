@@ -22,13 +22,16 @@ require __DIR__ . '/../src/bootstrap.php';
 use App\Auth\AuthIdentityRepository;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
+use App\Auth\InvitationAcceptance;
 use App\Auth\InvitationRepository;
 use App\Auth\PasswordCredentialRepository;
 use App\Auth\SessionIssuer;
+use App\Controllers\InvitationController;
 use App\Controllers\SessionController;
 use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
+use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
 
@@ -97,8 +100,16 @@ function sessionCount(PDO $pdo, int $userId): int
     return (int) $stmt->fetchColumn();
 }
 
-$controller = new SessionController($pdo, new AuthService($pdo, $config), new GoogleTokenVerifier($config), new AuditLogger($pdo), new AuthIdentityRepository($pdo), new PasswordCredentialRepository($pdo), new InvitationRepository($pdo), new SessionIssuer($pdo, $config));
+$auth = new AuthService($pdo, $config);
+$verifier = new GoogleTokenVerifier($config);
+$audit = new AuditLogger($pdo);
 $identities = new AuthIdentityRepository($pdo);
+$passwords = new PasswordCredentialRepository($pdo);
+$invitations = new InvitationRepository($pdo);
+$issuer = new SessionIssuer($pdo, $config);
+$acceptance = new InvitationAcceptance($pdo, $invitations, $passwords, $identities, $audit, $issuer);
+$controller = new SessionController($pdo, $auth, $verifier, $audit, $identities, $passwords, $acceptance, $issuer);
+$inviteController = new InvitationController($pdo, $auth, $verifier, new Mailer($config), $config, $audit, $acceptance, $invitations, $issuer);
 
 try {
     $inviter = createUser($pdo, "google-inviter-{$suffix}@example.test", 'admin'); $userIds[] = $inviter;
@@ -174,8 +185,32 @@ try {
     check(($identities->findByProviderSubject('google', "sub-new-{$suffix}")['user_id'] ?? null) == $newUser, 'invite sign-up did not link Google');
     check(inviteStatus($pdo, $newInvite) === 'accepted' && sessionCount($pdo, $newUser) === 1, 'invite not accepted or no session issued');
 
+    // The dedicated acceptance route uses the same transaction and keeps its profile defaults.
+    $acceptGoogle = static fn(string $inviteToken, string $googleToken, array $extra = []): App\Http\Response => $inviteController->acceptGoogle(new Request(
+        'POST', '/api/v1/auth/invitations/accept-google', json_encode([
+            'invite_token' => $inviteToken,
+            'google_id_token' => $googleToken,
+        ] + $extra, JSON_THROW_ON_ERROR), [], [], [], [], ['Origin' => 'http://localhost:3000', 'Content-Type' => 'application/json']
+    ));
+    $email = "google-dedicated-{$suffix}@example.test";
+    $dedicatedInvite = invite($pdo, $inviter, $email);
+    $subject = "sub-dedicated-{$suffix}";
+    $challenge = $issuer->googleChallenges()->create(null);
+    $photo = 'https://example.test/avatar.png';
+    $accepted = $acceptGoogle($dedicatedInvite, googleToken($signingKey, $subject, $email, [
+        'name' => 'Provider Display Name', 'picture' => $photo, 'nonce' => $challenge['nonce'], 'auth_time' => time(),
+    ]), ['challenge_id' => $challenge['challenge_id']]);
+    $acceptedUser = json_decode($accepted->body, true)['user'];
+    $dedicatedUser = (int) $acceptedUser['id'];
+    $userIds[] = $dedicatedUser;
+    check($accepted->status === 201 && $acceptedUser['display_name'] === 'Provider Display Name' && $acceptedUser['avatar_url'] === $photo, 'dedicated invite acceptance lost Google profile fields');
+    check(preg_match('/^sid_recent=[a-f0-9]{64};/', $accepted->headers['Set-Cookie'][1] ?? '') === 1, 'dedicated invite acceptance lost recent Google proof');
+    check(inviteStatus($pdo, $dedicatedInvite) === 'accepted' && sessionCount($pdo, $dedicatedUser) === 1, 'dedicated invite acceptance did not complete atomically');
+    $duplicateInvite = invite($pdo, $inviter, $email);
+    fails(fn() => $acceptGoogle($duplicateInvite, googleToken($signingKey, "sub-duplicate-{$suffix}", $email)), 409, 'CONFLICT', 'dedicated invite for an existing account');
+    check(inviteStatus($pdo, $duplicateInvite) === 'pending' && sessionCount($pdo, $dedicatedUser) === 1, 'duplicate dedicated invite changed the existing account');
+
     // An invitation's final transition must reject an expired or revoked row.
-    $invitations = new InvitationRepository($pdo);
     foreach ([
         'expired' => 'expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND)',
         'revoked' => "status = 'revoked'",

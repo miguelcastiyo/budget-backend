@@ -408,7 +408,7 @@ paths:
     post:
       tags: [Auth]
       summary: Accept invite with Google
-      description: Creates or resolves the invited Google account, creates a session, and completes invite acceptance. When an invite token is present, frontends should keep users in invite-acceptance mode and use this route instead of the normal Google sign-in route.
+      description: Creates the invited Google account, issues a session, and completes invite acceptance. An existing account for the invited email returns a conflict. Frontends use this route for invite-token Google setup.
       security: []
       requestBody:
         required: true

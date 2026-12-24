@@ -4,11 +4,10 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
-use App\Auth\AuthIdentityRepository;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
+use App\Auth\InvitationAcceptance;
 use App\Auth\InvitationRepository;
-use App\Auth\PasswordCredentialRepository;
 use App\Auth\PasswordPolicy;
 use App\Auth\SessionIssuer;
 use App\Core\Config;
@@ -31,8 +30,7 @@ final class InvitationController
         private readonly Mailer $mailer,
         private readonly Config $config,
         private readonly AuditLogger $audit,
-        private readonly AuthIdentityRepository $identities,
-        private readonly PasswordCredentialRepository $passwords,
+        private readonly InvitationAcceptance $acceptance,
         private readonly InvitationRepository $invitations,
         private readonly SessionIssuer $sessions
     ) {
@@ -350,155 +348,43 @@ SQL;
     public function acceptPassword(Request $request): Response
     {
         $payload = $request->json();
-
         $inviteToken = trim((string) ($payload['invite_token'] ?? ''));
         $displayName = UserProfileRules::validateDisplayName($payload['display_name'] ?? null);
         $password = (string) ($payload['password'] ?? '');
-        $clientType = (string) ($payload['client_type'] ?? 'web');
 
         if ($inviteToken === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
         PasswordPolicy::assertAcceptable($password);
-        if (!in_array($clientType, ['web', 'native'], true)) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'client_type', 'message' => 'must be web or native'],
-            ]);
-        }
-        $this->sessions->requireWebOrigin($request, $clientType);
-
-        $this->pdo->beginTransaction();
-        try {
-            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
-            $email = (string) $invitation['email'];
-
-            $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-            $exists->execute([':email' => $email]);
-            if ($exists->fetch()) {
-                throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
-            }
-
-            $insertUser = $this->pdo->prepare(
-                'INSERT INTO users (email, display_name, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, 1, :role, \'vault_setup_required\')'
-            );
-            $passwordHash = PasswordPolicy::hash($password);
-            $insertUser->execute([
-                ':email' => $email,
-                ':display_name' => $displayName,
-                ':role' => (string) $invitation['role'],
-            ]);
-
-            $userId = (int) $this->pdo->lastInsertId();
-            $this->passwords->create($userId, $passwordHash);
-            $this->invitations->markAccepted((int) $invitation['id'], $userId);
-            $this->audit->record(
-                $request,
-                $userId,
-                'session',
-                'invitation.accepted',
-                'invitation',
-                (string) $invitation['invite_id'],
-                [
-                    'accepted_user_id' => (string) $userId,
-                    'email' => $email,
-                    'role' => (string) $invitation['role'],
-                    'auth_method' => 'password',
-                ]
-            );
-
-            $session = $this->sessions->create($userId, $clientType, $request);
-
-            $this->pdo->commit();
-
-            return $this->sessions->respond($userId, $session, $clientType, 201);
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        $clientType = $this->acceptanceClientType($request, $payload);
+        return $this->acceptance->accept($request, $inviteToken, $displayName, $clientType, $password);
     }
 
     public function acceptGoogle(Request $request): Response
     {
         $payload = $request->json();
-
         $inviteToken = trim((string) ($payload['invite_token'] ?? ''));
         $googleIdToken = trim((string) ($payload['google_id_token'] ?? ''));
         $displayName = UserProfileRules::validateDisplayName($payload['display_name'] ?? null, optional: true);
-        $clientType = (string) ($payload['client_type'] ?? 'web');
 
         if ($inviteToken === '' || $googleIdToken === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
+        $clientType = $this->acceptanceClientType($request, $payload);
+        $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
+        return $this->acceptance->accept($request, $inviteToken, $displayName, $clientType, $googleIdentity, $payload['challenge_id'] ?? null);
+    }
+
+    private function acceptanceClientType(Request $request, array $payload): string
+    {
+        $clientType = (string) ($payload['client_type'] ?? 'web');
         if (!in_array($clientType, ['web', 'native'], true)) {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                 ['field' => 'client_type', 'message' => 'must be web or native'],
             ]);
         }
         $this->sessions->requireWebOrigin($request, $clientType);
-
-        $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
-        $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
-        $email = strtolower($googleIdentity['email']);
-
-        $this->pdo->beginTransaction();
-        try {
-            $invitation = $this->invitations->findActiveByToken($inviteToken, forUpdate: true);
-            if (strtolower((string) $invitation['email']) !== $email) {
-                throw new HttpException(409, 'CONFLICT', 'Google email does not match invite email');
-            }
-
-            $exists = $this->pdo->prepare('SELECT id FROM users WHERE email = :email LIMIT 1');
-            $exists->execute([':email' => $email]);
-            if ($exists->fetch()) {
-                throw new HttpException(409, 'CONFLICT', 'User already exists for this invitation email');
-            }
-
-            $resolvedDisplayName = $displayName !== ''
-                ? $displayName
-                : $this->resolveGoogleDisplayName($googleIdentity['name'] ?? null, $email, (string) $invitation['invitee_name']);
-
-            $insertUser = $this->pdo->prepare(
-                'INSERT INTO users (email, display_name, avatar_url, email_verified, role, financial_privacy_state) VALUES (:email, :display_name, :avatar_url, 1, :role, \'vault_setup_required\')'
-            );
-            $insertUser->execute([
-                ':email' => $email,
-                ':display_name' => $resolvedDisplayName,
-                ':avatar_url' => $googleAvatarUrl,
-                ':role' => (string) $invitation['role'],
-            ]);
-
-            $userId = (int) $this->pdo->lastInsertId();
-            $this->identities->createGoogle($userId, (string) $googleIdentity['subject'], $email, true);
-            $this->invitations->markAccepted((int) $invitation['id'], $userId);
-            $this->audit->record(
-                $request,
-                $userId,
-                'session',
-                'invitation.accepted',
-                'invitation',
-                (string) $invitation['invite_id'],
-                [
-                    'accepted_user_id' => (string) $userId,
-                    'email' => $email,
-                    'role' => (string) $invitation['role'],
-                    'auth_method' => 'google',
-                ]
-            );
-
-            $authTime = $this->sessions->googleChallenges()->authenticate($googleIdentity, $payload['challenge_id'] ?? null);
-            $session = $this->sessions->create($userId, $clientType, $request, $authTime, interactive: $authTime !== null);
-
-            $this->pdo->commit();
-
-            return $this->sessions->respond($userId, $session, $clientType, 201);
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        return $clientType;
     }
 
     private function parseInviteExpiry(string $expiresAtInput): string
@@ -578,27 +464,5 @@ SQL;
         }
 
         return 'password';
-    }
-
-    private function resolveGoogleDisplayName(?string $googleName, string $email, string $inviteeName = ''): string
-    {
-        $candidate = trim((string) ($googleName ?? ''));
-        if ($candidate !== '') {
-            return mb_substr($candidate, 0, UserProfileRules::DISPLAY_NAME_MAX_LENGTH, 'UTF-8');
-        }
-
-        $candidate = trim($inviteeName);
-        if ($candidate !== '') {
-            return $candidate;
-        }
-
-        $localPart = explode('@', $email, 2)[0] ?? '';
-        $normalized = preg_replace('/[._-]+/', ' ', $localPart);
-        $normalized = trim((string) $normalized);
-        if ($normalized === '') {
-            return 'Budget User';
-        }
-
-        return ucwords($normalized);
     }
 }

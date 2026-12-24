@@ -16,6 +16,7 @@ if (!preg_match('/^mysql:.*dbname=([^;]+)/', $dsn, $match) || !str_ends_with($ma
 require __DIR__ . '/../src/bootstrap.php';
 putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 
+use App\Auth\InvitationAcceptance;
 use App\Auth\InvitationRepository;
 use App\Auth\SessionIssuer;
 use App\Controllers\PasswordResetController;
@@ -84,15 +85,19 @@ try {
         ':client_type' => 'web',
     ]);
 
+    $audit = new AuditLogger($pdo);
+    $identities = new AuthIdentityRepository($pdo);
+    $passwords = new PasswordCredentialRepository($pdo);
+    $issuer = new SessionIssuer($pdo, $config);
     $application = new SessionController(
         $pdo,
         new AuthService($pdo, $config),
         new GoogleTokenVerifier($config),
-        new AuditLogger($pdo),
-        new AuthIdentityRepository($pdo),
-        new PasswordCredentialRepository($pdo),
-        new InvitationRepository($pdo),
-        new SessionIssuer($pdo, $config)
+        $audit,
+        $identities,
+        $passwords,
+        new InvitationAcceptance($pdo, new InvitationRepository($pdo), $passwords, $identities, $audit, $issuer),
+        $issuer
     );
 
     try {

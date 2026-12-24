@@ -25,6 +25,7 @@ use App\Auth\AuthIdentityRepository;
 use App\Auth\AuthMethodService;
 use App\Auth\AuthService;
 use App\Auth\GoogleTokenVerifier;
+use App\Auth\InvitationAcceptance;
 use App\Auth\InvitationRepository;
 use App\Auth\PasskeyRepository;
 use App\Auth\PasskeyService;
@@ -93,7 +94,12 @@ function backdateAuth(PDO $pdo, string $sessionId): void
 function body(App\Http\Response $response): array { return json_decode($response->body, true, 512, JSON_THROW_ON_ERROR); }
 
 $service = new PasskeyService($pdo, $config, new PasskeyRepository($pdo), new WebAuthnRelyingParty($config), new RecentAuthGuard($config), new SessionIssuer($pdo, $config), new AuditLogger($pdo));
-$sessions = new SessionController($pdo, new AuthService($pdo, $config), new GoogleTokenVerifier($config), new AuditLogger($pdo), new AuthIdentityRepository($pdo), new PasswordCredentialRepository($pdo), new InvitationRepository($pdo), new SessionIssuer($pdo, $config), $service);
+$issuer = new SessionIssuer($pdo, $config);
+$audit = new AuditLogger($pdo);
+$identities = new AuthIdentityRepository($pdo);
+$passwords = new PasswordCredentialRepository($pdo);
+$acceptance = new InvitationAcceptance($pdo, new InvitationRepository($pdo), $passwords, $identities, $audit, $issuer);
+$sessions = new SessionController($pdo, new AuthService($pdo, $config), new GoogleTokenVerifier($config), $audit, $identities, $passwords, $acceptance, $issuer, $service);
 $anon = request('/auth/sessions/passkey');
 
 try {
