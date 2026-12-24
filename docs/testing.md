@@ -66,7 +66,7 @@ It is never loaded by the application.
 probes, password sessions and CSRF, Vault setup, encrypted-record isolation,
 Vault unlock grace, invitations, session maintenance (including sliding-expiry
 cookie renewal), passkey registration, sign-in, re-authentication and removal,
-and password reset. CI and the deployment
+Quick Unlock, and password reset. CI and the deployment
 checks run it against a disposable database. Locally, create an empty database
 named `budget_backend_e2e_test`, load `schema.sql`, and run:
 
@@ -78,6 +78,13 @@ DB_USER='<test user>' DB_PASS='<test password>' php scripts/test_http_e2e.php
 
 The script creates accounts and records and does not remove them. Never point
 it at application data.
+
+When dependencies change, verify the HTTP fields the client relies on for the
+affected journey. Quick Unlock's HTTP test checks that an active credential
+and its pending replacement each get the correct stored PRF input under
+the same encoded ID in `allowCredentials` and `evalByCredential`. The
+software authenticator verifies signed WebAuthn ceremonies in these tests.
+Physical-device coverage is documented in [Quick Unlock integration readiness](quick-unlock-integration-readiness.md).
 
 ### Session hardening checks
 

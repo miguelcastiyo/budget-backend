@@ -84,6 +84,7 @@ paths:
     post:
       tags: [Vault]
       summary: Create current-device Quick Unlock assertion options
+      description: The extensions.prf.evalByCredential map uses the same unpadded base64url credential IDs as allowCredentials. Each entry supplies the stored PRF input for that credential.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '200': {description: WebAuthn request options}

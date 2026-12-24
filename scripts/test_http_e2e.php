@@ -511,7 +511,10 @@ try {
     $retiredQuickIds = [];
     $activeQuickId = $quickId;
     foreach (['pending', 'active'] as $registrationStatus) {
+        $previousCredentialId = b64url($quickAuthenticator->credentialId);
+        $previousPrfInput = $prfInput;
         $quickAuthenticator = new SoftwareAuthenticator();
+        $prfInput = b64url(random_bytes(32));
         $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
         expectStatus($quickOptions, 200, 'Quick Unlock replacement registration options');
         $registrationPayload = [
@@ -532,6 +535,22 @@ try {
             check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === [$activeQuickId => 'active', $replacementId => 'pending'], 'pending replacement retired the active credential early');
             $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
             expectStatus($quickOptions, 200, 'pending replacement assertion options');
+            $expectedPrfInputs = [
+                $previousCredentialId => ['first' => $previousPrfInput],
+                b64url($quickAuthenticator->credentialId) => ['first' => $prfInput],
+            ];
+            $allowedIds = array_column($quickOptions[1]['allowCredentials'] ?? [], 'id');
+            $expectedIds = array_keys($expectedPrfInputs);
+            sort($allowedIds);
+            sort($expectedIds);
+            check($allowedIds === $expectedIds, 'Quick Unlock options must allow both the active and pending credential');
+            $prfInputs = $quickOptions[1]['extensions']['prf']['evalByCredential'] ?? [];
+            ksort($prfInputs);
+            ksort($expectedPrfInputs);
+            check(
+                $prfInputs === $expectedPrfInputs,
+                'Quick Unlock options must pair each allowed credential ID with its own stored PRF input'
+            );
             expectStatus(request('POST', $quickBase . '/assertion/complete', [
                 'challenge_id' => $quickOptions[1]['challenge_id'],
                 'credential' => $quickAuthenticator->assert($quickOptions[1]),
