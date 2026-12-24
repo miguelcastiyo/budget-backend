@@ -581,22 +581,6 @@ final class ProfileController
             'first_import_completed' => true,
             'onboarding_dismissed' => $onboardingDismissed,
             'recommended_next_action' => 'none',
-            'setup_tasks' => [
-                $this->setupTask('add_first_transaction', 'Add your first transaction', true),
-                $this->setupTask('add_recurring_expenses', 'Add fixed monthly bills', true),
-                $this->setupTask('import_transactions', 'Import past transactions', true),
-            ],
-        ];
-    }
-
-    /** @return array{key:string,label:string,status:string,completed:bool} */
-    private function setupTask(string $key, string $label, bool $completed): array
-    {
-        return [
-            'key' => $key,
-            'label' => $label,
-            'status' => $completed ? 'completed' : 'available',
-            'completed' => $completed,
         ];
     }
 

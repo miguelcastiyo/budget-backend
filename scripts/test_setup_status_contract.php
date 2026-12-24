@@ -14,7 +14,7 @@ foreach (['budget_settings', 'transactions', 'recurring_expenses', 'csv_import_r
     }
 }
 
-foreach (['budget_profile_complete', 'has_transactions', 'has_recurring_expenses', 'has_imported_data', 'onboarding_dismissed', 'recommended_next_action', 'setup_tasks'] as $field) {
+foreach (['budget_profile_complete', 'has_transactions', 'has_recurring_expenses', 'has_imported_data', 'onboarding_dismissed', 'recommended_next_action'] as $field) {
     if (!str_contains($source, "'{$field}'")) {
         throw new RuntimeException("setup-status contract field is missing: {$field}");
     }

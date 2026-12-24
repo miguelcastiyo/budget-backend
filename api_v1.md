@@ -535,42 +535,21 @@ Notes:
 ### 4.5 Setup Status
 `GET /me/setup-status`
 
-Purpose:
-- Returns the first-run setup state used by onboarding and the dashboard checklist.
-- Keeps setup heuristics out of the frontend.
+Returns account onboarding preferences and compatibility fields. The client
+derives financial setup progress from encrypted records.
 
 Response `200`:
 ```json
 {
   "budget_profile_complete": true,
-  "has_transactions": false,
-  "has_recurring_expenses": false,
-  "has_imported_data": false,
-  "first_transaction_added": false,
-  "first_recurring_expense_added": false,
-  "first_import_completed": false,
+  "has_transactions": true,
+  "has_recurring_expenses": true,
+  "has_imported_data": true,
+  "first_transaction_added": true,
+  "first_recurring_expense_added": true,
+  "first_import_completed": true,
   "onboarding_dismissed": false,
-  "recommended_next_action": "add_first_transaction",
-  "setup_tasks": [
-    {
-      "key": "add_first_transaction",
-      "label": "Add your first transaction",
-      "status": "available",
-      "completed": false
-    },
-    {
-      "key": "add_recurring_expenses",
-      "label": "Add fixed monthly bills",
-      "status": "available",
-      "completed": false
-    },
-    {
-      "key": "import_transactions",
-      "label": "Import past transactions",
-      "status": "available",
-      "completed": false
-    }
-  ]
+  "recommended_next_action": "none"
 }
 ```
 

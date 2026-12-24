@@ -286,6 +286,19 @@ try {
     expectStatus($unknown, 422, 'reject unknown nested preference');
     check(($unknown[1]['error']['details'][0]['field'] ?? '') === 'appearance.unknown', 'nested preference error did not identify the field');
     expectStatus(request('PATCH', '/me/onboarding-state', ['onboarding_dismissed' => true], $cookie, $csrf), 200, 'dismiss onboarding');
+    $setupStatus = request('GET', '/me/setup-status', null, $cookie);
+    expectStatus($setupStatus, 200, 'setup status after dismissing onboarding');
+    check($setupStatus[1] === [
+        'budget_profile_complete' => true,
+        'has_transactions' => true,
+        'has_recurring_expenses' => true,
+        'has_imported_data' => true,
+        'first_transaction_added' => true,
+        'first_recurring_expense_added' => true,
+        'first_import_completed' => true,
+        'onboarding_dismissed' => true,
+        'recommended_next_action' => 'none',
+    ], 'setup status returned unexpected account metadata');
     $theme = request('PATCH', '/me/preferences', ['appearance' => ['theme' => 'light']], $cookie, $csrf);
     expectStatus($theme, 200, 'update theme');
     check(($theme[1]['appearance']['accent'] ?? null) === 'ocean', 'theme-only patch changed the stored accent');

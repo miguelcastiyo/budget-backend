@@ -1248,7 +1248,7 @@ paths:
     get:
       tags: [Profile]
       summary: Get first-run setup status
-      description: Returns deterministic setup state for onboarding and dashboard prompts.
+      description: Returns account onboarding preferences and compatibility fields. The client derives financial setup progress from encrypted records.
       responses:
         '200':
           description: Setup status
@@ -1969,21 +1969,6 @@ components:
           type: boolean
       required: [changes, next_cursor, has_more]
 
-    SetupTask:
-      type: object
-      properties:
-        key:
-          type: string
-          enum: [add_first_transaction, add_recurring_expenses, import_transactions]
-        label:
-          type: string
-        status:
-          type: string
-          enum: [available, completed]
-        completed:
-          type: boolean
-      required: [key, label, status, completed]
-
     SetupStatus:
       type: object
       properties:
@@ -2006,10 +1991,6 @@ components:
         recommended_next_action:
           type: string
           enum: [complete_budget_profile, add_first_transaction, add_recurring_expenses, import_transactions, none]
-        setup_tasks:
-          type: array
-          items:
-            $ref: '#/components/schemas/SetupTask'
       required:
         - budget_profile_complete
         - has_transactions
@@ -2020,7 +2001,6 @@ components:
         - first_import_completed
         - onboarding_dismissed
         - recommended_next_action
-        - setup_tasks
 
     AuthUser:
       type: object
