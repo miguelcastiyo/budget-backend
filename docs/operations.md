@@ -160,6 +160,33 @@ enrollments remain visible and removable in Settings after session pruning.
 The script is safe to rerun and refuses to run alongside itself. Snapshot
 copies remain until the snapshot-retention boundary above.
 
+## Password reset email delivery
+
+Password reset requests commit before any email delivery. To enable background
+delivery with retries, apply the database migration, generate a dedicated key
+with `openssl rand -hex 32`, and set `PASSWORD_RESET_DELIVERY_KEY` in protected
+configuration shared by PHP-FPM and the worker. Install the following cron job
+with the same database, `APP_URL`, and mail transport configuration as the API.
+Install and verify the worker before enabling the key in the API.
+
+```cron
+* * * * * cd /var/www/budget-backend && /usr/bin/php scripts/send_password_reset_emails.php 2>&1 | /usr/bin/logger -t budget-password-reset
+```
+
+Without a key, the API attempts delivery inline after the transaction commits.
+With a key, the reset row serves as the queue entry and the API returns `202`
+without contacting the provider. A worker handles up to 10 jobs per run, retries
+failed sends after a minute, and skips expired or superseded requests. Overlapping
+workers on the same database do not process the same queue concurrently.
+If the provider accepted a message just before the worker stopped, a retry may
+send another copy of the same single-use link. Worker output contains counts
+only. Watch the `retrying` count and `password_reset_delivery_failed` events.
+
+The database stores only the reset token hash. The dedicated key lets the worker
+reproduce a queued link and must be kept outside database backups. To rotate it,
+disable queueing in the API first and let a worker with the old key drain pending
+jobs through delivery or expiry. Then install the replacement key in both places.
+
 ## Logging and audit safety
 
 Operational events use allow-listed metadata only. Never log request/response

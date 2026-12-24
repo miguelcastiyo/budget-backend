@@ -10,7 +10,7 @@ use App\Core\Config;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Http\Response;
-use App\Mail\PasswordResetEmailTemplate;
+use App\Mail\PasswordResetDelivery;
 use App\Mail\Mailer;
 use App\Security\AuditLogger;
 use App\Support\Str;
@@ -40,8 +40,9 @@ final class PasswordResetController
 
         $genericResponse = Response::json([
             'status' => 'accepted',
-            'message' => 'If a password account exists for that email, a reset link has been sent.',
+            'message' => 'If a password account exists for that email, a reset link will be sent shortly.',
         ], 202);
+        $delivery = new PasswordResetDelivery($this->pdo, $this->config, $this->mailer);
 
         $lookup = $this->pdo->prepare('SELECT id, email FROM users WHERE email = :email AND is_active = 1 LIMIT 1');
         $lookup->execute([':email' => $email]);
@@ -54,7 +55,8 @@ final class PasswordResetController
         }
 
         $requestId = Str::randomId('prr');
-        $resetToken = Str::randomHex(24);
+        $queuedToken = $delivery->queuedToken($requestId);
+        $resetToken = $queuedToken ?? Str::randomHex(24);
         $resetTokenHash = Str::hashSha256($resetToken);
         $ttlMinutes = max(1, $this->config->getInt('PASSWORD_RESET_TOKEN_TTL_MINUTES', 30));
         $expiresAt = gmdate('Y-m-d H:i:s', time() + ($ttlMinutes * 60));
@@ -70,21 +72,17 @@ final class PasswordResetController
             $this->passwords->cancelPendingResets((int) $user['id']);
 
             $insert = $this->pdo->prepare(
-                "INSERT INTO password_reset_requests (request_id, user_id, reset_token_hash, status, expires_at) VALUES (:request_id, :user_id, :reset_token_hash, 'pending', :expires_at)"
+                "INSERT INTO password_reset_requests (request_id, user_id, reset_token_hash, status, expires_at, delivery_after)
+                 VALUES (:request_id, :user_id, :reset_token_hash, 'pending', :expires_at,
+                         IF(:queued = 1, UTC_TIMESTAMP(), NULL))"
             );
             $insert->execute([
                 ':request_id' => $requestId,
                 ':user_id' => $user['id'],
                 ':reset_token_hash' => $resetTokenHash,
                 ':expires_at' => $expiresAt,
+                ':queued' => (int) ($queuedToken !== null),
             ]);
-
-            $this->sendPasswordResetEmail(
-                toEmail: (string) $lockedUser['email'],
-                resetToken: $resetToken,
-                expiresAt: $expiresAt,
-                displayName: (string) $lockedUser['display_name']
-            );
 
             $this->audit->record(
                 $request,
@@ -106,6 +104,14 @@ final class PasswordResetController
                 $this->pdo->rollBack();
             }
             throw $e;
+        }
+
+        if ($queuedToken === null) {
+            try {
+                $delivery->send((string) $lockedUser['email'], $resetToken, $expiresAt, (string) $lockedUser['display_name']);
+            } catch (\RuntimeException $error) {
+                error_log('Password reset email delivery failed (' . $error::class . ')');
+            }
         }
 
         return $genericResponse;
@@ -198,18 +204,5 @@ final class PasswordResetController
         );
         $stmt->execute([':id' => $userId]);
         return $stmt->fetch();
-    }
-
-    private function sendPasswordResetEmail(string $toEmail, string $resetToken, string $expiresAt, string $displayName): void
-    {
-        $appUrl = rtrim((string) $this->config->get('APP_URL', 'http://localhost:8000'), '/');
-        $resetUrl = $appUrl . '/password-reset/' . rawurlencode($resetToken);
-
-        $this->mailer->send(
-            $toEmail,
-            PasswordResetEmailTemplate::SUBJECT,
-            PasswordResetEmailTemplate::text($resetUrl, $expiresAt, $displayName),
-            PasswordResetEmailTemplate::html($resetUrl, $expiresAt, $displayName)
-        );
     }
 }

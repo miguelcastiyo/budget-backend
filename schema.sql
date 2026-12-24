@@ -331,6 +331,7 @@ CREATE TABLE password_reset_requests (
   status ENUM('pending', 'used', 'expired', 'cancelled') NOT NULL DEFAULT 'pending',
   expires_at DATETIME NOT NULL,
   used_at DATETIME NULL,
+  delivery_after DATETIME NULL,
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
@@ -338,6 +339,7 @@ CREATE TABLE password_reset_requests (
   UNIQUE KEY uq_password_reset_requests_token_hash (reset_token_hash),
   KEY idx_password_reset_requests_user_status (user_id, status),
   KEY idx_password_reset_requests_expires_at (expires_at),
+  KEY idx_password_reset_delivery (status, delivery_after, id),
   CONSTRAINT fk_password_reset_requests_user
     FOREIGN KEY (user_id) REFERENCES users (id),
   CONSTRAINT chk_password_reset_requests_used CHECK (

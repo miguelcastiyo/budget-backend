@@ -673,7 +673,9 @@ paths:
     post:
       tags: [Auth]
       summary: Request an email/password account reset link
-      description: Always returns the same accepted response for valid email syntax. Only active password accounts receive reset emails.
+      description: >-
+        Eligible and unknown accounts receive the same accepted response. Only active password
+        accounts receive reset emails. Delivery can complete after this response.
       security: []
       requestBody:
         required: true

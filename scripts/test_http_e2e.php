@@ -10,6 +10,12 @@ if (getenv('BACKEND_E2E_TEST') !== '1' || !preg_match('/^mysql:.*(?:^|;)dbname=b
 }
 require __DIR__ . '/../src/bootstrap.php';
 require __DIR__ . '/support/SoftwareAuthenticator.php';
+if (($argv[1] ?? '') === 'request-reset-inline') {
+    $body = stream_get_contents(STDIN);
+    $request = new App\Http\Request('POST', '/api/v1/auth/password-reset/request', $body, [], [], [], [], []);
+    echo App\Core\App::serve($request)->status;
+    exit;
+}
 if (($argv[1] ?? '') === 'confirm-reset') {
     $body = stream_get_contents(STDIN);
     $request = new App\Http\Request('POST', '/api/v1/auth/password-reset/confirm', $body, [], [], [], [], []);
@@ -35,6 +41,8 @@ putenv('SESSION_WEB_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('ERROR_ALERT_WEBHOOK_URL=');
 putenv('MAIL_TRANSPORT=log');
 putenv('MAIL_LOG_PATH=' . $tmp . '/mail.log');
+putenv('PASSWORD_RESET_DELIVERY_KEY=' . bin2hex(random_bytes(32)));
+putenv('RATE_LIMIT_PASSWORD_RESET_REQUEST_MAX=6');
 putenv('WEBAUTHN_RP_ID=localhost');
 putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('RATE_LIMIT_AUTH_MAX=20');
@@ -120,6 +128,21 @@ function mailedToken(string $to, string $pattern): string {
         if (is_array($entry) && ($entry['to'] ?? '') === $to && preg_match($pattern, (string) ($entry['text'] ?? ''), $m) === 1) return rawurldecode($m[1]);
     }
     throw new RuntimeException('No mailed token found for ' . $to);
+}
+
+function runPasswordResetDelivery(int $expectedExit = 0, array $environment = []): array {
+    $process = proc_open(
+        [PHP_BINARY, __DIR__ . '/send_password_reset_emails.php'],
+        [1 => ['pipe', 'w'], 2 => STDERR],
+        $pipes,
+        null,
+        $environment + getenv()
+    );
+    check(is_resource($process), 'could not start password reset delivery worker');
+    $output = stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    check(proc_close($process) === $expectedExit, 'unexpected password reset worker exit status: ' . $output);
+    return json_decode($output, true, flags: JSON_THROW_ON_ERROR);
 }
 
 try {
@@ -556,13 +579,76 @@ try {
     check($passkeyLimited !== null && preg_match('/^Retry-After:\s*\d+/mi', $passkeyLimited[3]) === 1, 'passkey sign-in is not rate limited');
     echo "HTTP passkeys passed\n";
 
+    // Inline compatibility mode releases the account lock even if the mailer stalls.
+    $mailFile = fopen($tmp . '/mail.log', 'a');
+    check(is_resource($mailFile) && flock($mailFile, LOCK_EX), 'could not block mail delivery for the lock test');
+    $inlineProcess = null;
+    try {
+        $inlineProcess = proc_open(
+            [PHP_BINARY, __FILE__, 'request-reset-inline'],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => STDERR],
+            $inlinePipes,
+            null,
+            ['PASSWORD_RESET_DELIVERY_KEY' => ''] + getenv()
+        );
+        check(is_resource($inlineProcess), 'could not start the inline password reset request');
+        fwrite($inlinePipes[0], json_encode(['email' => $ownerEmail], JSON_THROW_ON_ERROR));
+        fclose($inlinePipes[0]);
+        $committed = $pdo->prepare('SELECT 1 FROM password_reset_requests WHERE user_id = ? AND delivery_after IS NULL');
+        $visible = false;
+        for ($i = 0; $i < 100 && !$visible; $i++) {
+            $committed->execute([$ownerId]);
+            $visible = $committed->fetchColumn() !== false;
+            if (!$visible) {
+                usleep(50000);
+            }
+        }
+        check($visible && proc_get_status($inlineProcess)['running'], 'reset request must commit while email delivery is blocked');
+        $pdo->beginTransaction();
+        $accountLock = $pdo->prepare('SELECT 1 FROM users WHERE id = ? FOR UPDATE NOWAIT');
+        try {
+            $accountLock->execute([$ownerId]);
+            check((int) $accountLock->fetchColumn() === 1, 'could not lock the account while mail delivery is blocked');
+        } finally {
+            $pdo->rollBack();
+        }
+    } finally {
+        flock($mailFile, LOCK_UN);
+        fclose($mailFile);
+        if (is_resource($inlineProcess)) {
+            $inlineStatus = trim(stream_get_contents($inlinePipes[1]));
+            fclose($inlinePipes[1]);
+            proc_close($inlineProcess);
+        }
+    }
+    check($inlineStatus === '202', 'inline password reset was not accepted');
+    mailedToken($ownerEmail, '#/password-reset/([^\s]+)#');
+
     // 6. Password reset: request, confirm, old password stops working.
-    expectStatus(request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']), 202, 'reset for unknown email');
+    $expiredJob = $pdo->prepare(
+        'UPDATE password_reset_requests SET delivery_after = UTC_TIMESTAMP(), expires_at = UTC_TIMESTAMP() WHERE user_id = ?'
+    );
+    $expiredJob->execute([$ownerId]);
+    check(runPasswordResetDelivery()['skipped'] === 1, 'worker attempted to deliver an expired job');
+    $unknownReset = request('POST', '/auth/password-reset/request', ['email' => 'nobody-' . $suffix . '@example.test']);
+    expectStatus($unknownReset, 202, 'reset for unknown email');
+    $mailBeforeReset = file_get_contents($tmp . '/mail.log');
+    expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'reset request later superseded before delivery');
     $resetRequested = request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]);
     expectStatus($resetRequested, 202, 'reset request');
-    check(($resetRequested[1]['status'] ?? '') === 'accepted', 'unexpected reset request body');
+    check($resetRequested[1] === $unknownReset[1] && ($resetRequested[1]['status'] ?? '') === 'accepted', 'reset response discloses account existence');
+    check(file_get_contents($tmp . '/mail.log') === $mailBeforeReset, 'HTTP request already attempted mail delivery');
+    $failedDelivery = runPasswordResetDelivery(1, ['MAIL_LOG_PATH' => $tmp . '/mail.log/invalid']);
+    check($failedDelivery['retrying'] === 1 && $failedDelivery['sent'] === 0, 'delivery failure did not leave the latest job queued');
+    check(runPasswordResetDelivery()['sent'] === 0, 'delivery retried before its next attempt');
+    $makeDue = $pdo->prepare("UPDATE password_reset_requests SET delivery_after = UTC_TIMESTAMP() WHERE user_id = ? AND status = 'pending'");
+    $makeDue->execute([$inviteeId]);
+    check($makeDue->rowCount() === 1, 'expected one current reset request to retry');
+    check(runPasswordResetDelivery()['sent'] === 1, 'worker did not deliver the current reset request');
+    check(runPasswordResetDelivery()['sent'] === 0, 'completed delivery ran twice');
     $supersededToken = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
     expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'replacement reset request');
+    check(runPasswordResetDelivery()['sent'] === 1, 'worker did not deliver the replacement reset link');
     $resetToken = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
     check($resetToken !== $supersededToken, 'replacement reset request reused a token');
     expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $supersededToken, 'password' => 'new-password-123']), 422, 'superseded reset token');
@@ -602,6 +688,7 @@ try {
     $reauthenticate = ['method' => 'password', 'password' => $resetPassword];
     expectStatus(request('POST', '/auth/sessions/reauth', $reauthenticate, $resetCookie, $resetCsrf), 200, 'reauthenticate to request email change');
     expectStatus(request('POST', '/auth/password-reset/request', ['email' => $inviteeEmail]), 202, 'issue a reset link to the old email');
+    check(runPasswordResetDelivery()['sent'] === 1, 'worker did not deliver the old email reset link');
     $oldEmailReset = mailedToken($inviteeEmail, '#/password-reset/([^\s]+)#');
     $priorEmail = 'pending-' . $suffix . '@example.test';
     $priorRequest = request('POST', '/me/email-change/request', ['new_email' => $priorEmail], $resetCookie, $resetCsrf);
@@ -631,6 +718,7 @@ try {
     $otherAccountSession = request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]);
     expectStatus($otherAccountSession, 200, 'second live session before password change');
     expectStatus(request('POST', '/auth/password-reset/request', ['email' => $newEmail]), 202, 'issue reset link before password change');
+    check(runPasswordResetDelivery()['sent'] === 1, 'worker did not deliver the pre-change reset link');
     $preChangeReset = mailedToken($newEmail, '#/password-reset/([^\s]+)#');
     expectStatus(request('PATCH', '/me/auth-methods/password', ['password' => 'account-changed-password'], $resetCookie, $resetCsrf), 200, 'change account password');
     expectStatus(request('GET', '/me', null, $resetCookie), 200, 'current session after password change');

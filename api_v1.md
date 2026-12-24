@@ -383,13 +383,15 @@ Response `202` is intentionally generic:
 ```json
 {
   "status": "accepted",
-  "message": "If a password account exists for that email, a reset link has been sent."
+  "message": "If a password account exists for that email, a reset link will be sent shortly."
 }
 ```
 
 Rules:
 - Only active email/password accounts receive reset emails.
 - Unknown emails and Google-only accounts receive the same generic response.
+- `202` acknowledges the request. Delivery may complete later, and a newer
+  request supersedes older links and queued sends.
 - Reset tokens are hashed at rest and expire after `PASSWORD_RESET_TOKEN_TTL_MINUTES` (default `30`).
 
 ### 3.7 Confirm Password Reset
