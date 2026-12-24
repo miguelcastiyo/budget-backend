@@ -289,9 +289,28 @@ final class EncryptedRecordService
     }
 
     private function validateRecordId(string $recordId): void { if (preg_match('/^(?:rec_[A-Za-z0-9_-]{8,90}|mig:[A-Za-z0-9_:-]{1,90})$/', $recordId) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); }
-    private function expectedRevision(mixed $value): int { if (filter_var($value, FILTER_VALIDATE_INT) === false || (int) $value < 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); return (int) $value; }
+    private function expectedRevision(mixed $value): int
+    {
+        $revision = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => PHP_INT_MAX - 1]]);
+        if ($revision === false) {
+            throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
+        }
+        return $revision;
+    }
+
     private function mutationId(mixed $value): string { if (!is_string($value) || preg_match('/^[A-Za-z0-9_-]{12,128}$/', $value) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); return $value; }
-    private function cursor(mixed $value): int { if ($value === null || $value === '') return 0; if (!is_string($value) || preg_match('/^(0|[1-9][0-9]{0,18})$/', $value) !== 1) throw new HttpException(422, 'ENCRYPTED_SYNC_CURSOR_INVALID', 'Sync cursor is invalid'); return (int) $value; }
+    private function cursor(mixed $value): int
+    {
+        if ($value === null || $value === '') {
+            return 0;
+        }
+        if (!is_string($value) || preg_match('/^(0|[1-9][0-9]{0,18})$/D', $value) !== 1
+            || ($cursor = filter_var($value, FILTER_VALIDATE_INT)) === false) {
+            throw new HttpException(422, 'ENCRYPTED_SYNC_CURSOR_INVALID', 'Sync cursor is invalid');
+        }
+        return $cursor;
+    }
+
     private function limit(mixed $value): int { if ($value === null || $value === '') return 50; $limit = filter_var($value, FILTER_VALIDATE_INT); if ($limit === false || $limit < 1 || $limit > self::MAX_SYNC_LIMIT) throw new HttpException(422, 'ENCRYPTED_SYNC_CURSOR_INVALID', 'Sync limit is invalid'); return (int) $limit; }
     private function decode(mixed $value, int $min, int $max): string { if (!is_string($value) || $value === '' || preg_match('/^[A-Za-z0-9_-]+$/', $value) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); $normalized = strtr($value, '-_', '+/'); $padding = strlen($normalized) % 4; if ($padding) $normalized .= str_repeat('=', 4 - $padding); $decoded = base64_decode($normalized, true); if ($decoded === false || strlen($decoded) < $min || strlen($decoded) > $max) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); return $decoded; }
     private function digest(array $envelope, string $mutationId): string { return hash('sha256', $envelope['vault_id'] . '|' . $envelope['record_id'] . '|' . $envelope['record_revision'] . '|' . $envelope['iv'] . '|' . $envelope['ciphertext'] . '|' . $mutationId); }

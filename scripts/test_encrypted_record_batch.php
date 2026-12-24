@@ -73,6 +73,13 @@ try {
         'tombstones' => [],
     ];
     batchError(fn() => $service->batch($auth, $invalid), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    $outOfRange = $invalid;
+    $outOfRange['updates'][1]['expected_revision'] = PHP_INT_MAX;
+    batchError(fn() => $service->batch($auth, $outOfRange), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    batchError(fn() => $service->update($auth, $b, $outOfRange['updates'][1]), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    batchError(fn() => $service->delete($auth, $b, $outOfRange['updates'][1]), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    batchError(fn() => $service->sync($auth, str_repeat('9', 19), 10), 'ENCRYPTED_SYNC_CURSOR_INVALID', 422);
+
     $rows = $pdo->prepare('SELECT record_id,record_revision,sync_sequence FROM encrypted_financial_records WHERE user_id=:user_id ORDER BY record_id'); $rows->execute([':user_id'=>$userId]);
     foreach ($rows->fetchAll() as $row) if ((int)$row['record_revision'] !== 1 || (int)$row['sync_sequence'] > 2) throw new RuntimeException('failed batch partially persisted');
     $all = $service->sync($auth, '0', 10); if (count($all['changes']) !== 2 || $all['next_cursor'] !== '2') throw new RuntimeException('batch sync sequence integrity failed');
