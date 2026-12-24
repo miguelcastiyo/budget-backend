@@ -775,6 +775,9 @@ activation must decode to exactly 40 bytes. PRF output, the derived Quick Unlock
 key, Vault key, passphrase, Recovery Code, and financial plaintext never cross
 the API.
 
+Registration uses the PRF input saved with its challenge. Completion may omit
+the repeated `prf_input`. A supplied value must match the original input.
+
 Vault unlock grace lets a client reopen its Vault after a page reload (iOS
 discards backgrounded web apps) without repeating Quick Unlock, for a short
 server-enforced window. It is a split key; see

@@ -17,8 +17,39 @@ final class QuickUnlockRepository
     }
 
     public function __construct(private readonly PDO $pdo) {}
-    public function createChallenge(int $userId,string $sessionId,string $purpose,?string $quickId,string $challenge,string $options,string $expiresAt): int { $s=$this->pdo->prepare('INSERT INTO webauthn_challenges (user_id,session_id,purpose,quick_unlock_id,challenge,options_json,expires_at) VALUES (:u,:s,:p,:q,:c,:o,:e)'); $s->bindValue(':u',$userId,PDO::PARAM_INT);$s->bindValue(':s',$sessionId);$s->bindValue(':p',$purpose);$s->bindValue(':q',$quickId);$s->bindValue(':c',$challenge,PDO::PARAM_LOB);$s->bindValue(':o',$options);$s->bindValue(':e',$expiresAt);$s->execute();return(int)$this->pdo->lastInsertId(); }
-    public function consumeChallenge(int $id,int $userId,string $sessionId,string $purpose):?array { $s=$this->pdo->prepare('UPDATE webauthn_challenges SET consumed_at=UTC_TIMESTAMP() WHERE id=:id AND user_id=:u AND session_id=:s AND purpose=:p AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP()');$s->execute([':id'=>$id,':u'=>$userId,':s'=>$sessionId,':p'=>$purpose]);if($s->rowCount()!==1)return null;$s=$this->pdo->prepare('SELECT * FROM webauthn_challenges WHERE id=:id');$s->execute([':id'=>$id]);$r=$s->fetch();return is_array($r)?$r:null; }
+    public function createChallenge(int $userId, string $sessionId, string $purpose, string $challenge, string $options, string $expiresAt): int
+    {
+        $statement = $this->pdo->prepare(
+            'INSERT INTO webauthn_challenges (user_id, session_id, purpose, challenge, options_json, expires_at)
+             VALUES (:user_id, :session_id, :purpose, :challenge, :options, :expires_at)'
+        );
+        $statement->bindValue(':user_id', $userId, PDO::PARAM_INT);
+        $statement->bindValue(':session_id', $sessionId);
+        $statement->bindValue(':purpose', $purpose);
+        $statement->bindValue(':challenge', $challenge, PDO::PARAM_LOB);
+        $statement->bindValue(':options', $options);
+        $statement->bindValue(':expires_at', $expiresAt);
+        $statement->execute();
+        return (int) $this->pdo->lastInsertId();
+    }
+
+    public function consumeChallenge(int $id, int $userId, string $sessionId, string $purpose): ?string
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE webauthn_challenges SET consumed_at = UTC_TIMESTAMP()
+             WHERE id = :id AND user_id = :user_id AND session_id = :session_id AND purpose = :purpose
+               AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()'
+        );
+        $statement->execute([':id' => $id, ':user_id' => $userId, ':session_id' => $sessionId, ':purpose' => $purpose]);
+        if ($statement->rowCount() !== 1) {
+            return null;
+        }
+        $options = $this->pdo->prepare('SELECT options_json FROM webauthn_challenges WHERE id = :id');
+        $options->execute([':id' => $id]);
+        $json = $options->fetchColumn();
+        return $json === false ? null : (string) $json;
+    }
+
     public function activeForDevice(int $userId,string $deviceId):array { $s=$this->pdo->prepare('SELECT * FROM vault_quick_unlock_credentials WHERE user_id=:u AND device_id=:d AND status IN ("active","pending") ORDER BY id ASC');$s->execute([':u'=>$userId,':d'=>$deviceId]);return$s->fetchAll()?:[]; }
     /** Load the latest credential state inside the assertion transaction. */
     public function lockActiveCredential(int $userId, string $deviceId, string $credentialId): ?array

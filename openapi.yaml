@@ -75,7 +75,7 @@ paths:
     post:
       tags: [Vault]
       summary: Verify and persist a Quick Unlock registration
-      description: A supplied wrapped_vault_key must decode to exactly 40 bytes. An active enrollment retires all other credentials for the current device.
+      description: A supplied wrapped_vault_key must decode to exactly 40 bytes. Registration uses the PRF input saved with the challenge. If supplied again at completion, prf_input must match. An active enrollment retires all other credentials for the current device.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '201': {description: Pending or active Quick Unlock credential}

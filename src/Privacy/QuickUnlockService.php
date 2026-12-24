@@ -21,13 +21,11 @@ use Webauthn\AuthenticatorAttestationResponseValidator;
 use Webauthn\AuthenticatorSelectionCriteria;
 use Webauthn\AuthenticationExtensions\AuthenticationExtensions;
 use Webauthn\AuthenticationExtensions\PseudoRandomFunctionInputExtensionBuilder;
-use Webauthn\CeremonyStep\CeremonyStepManagerFactory;
-use Webauthn\PublicKeyCredential;
 use Webauthn\PublicKeyCredentialCreationOptions;
+use Webauthn\PublicKeyCredentialOptions;
 use Webauthn\PublicKeyCredentialDescriptor;
 use Webauthn\PublicKeyCredentialParameters;
 use Webauthn\PublicKeyCredentialRequestOptions;
-use Webauthn\PublicKeyCredentialRpEntity;
 use Webauthn\PublicKeyCredentialUserEntity;
 
 final class QuickUnlockService
@@ -40,7 +38,7 @@ final class QuickUnlockService
 
     public function __construct(
         private readonly PDO $pdo,
-        private readonly Config $config,
+        Config $config,
         private readonly FinancialPrivacyStateService $states,
         private readonly VaultRepository $vaults,
         private readonly RecentAuthGuard $recentAuth,
@@ -53,10 +51,11 @@ final class QuickUnlockService
 
     public function registrationOptions(AuthContext $auth, Request $request): array
     {
-        $this->interactive($auth); $this->states->requireEncryptedAuthority($auth->userId()); $this->vaultRequired($auth->userId()); $this->recentAuth->requireRecentInteractiveSession($auth);
-        $input = $this->binary($request->input('prf_input'), 'prf_input', 32, 32);
-        $challenge = random_bytes(32); $rpId = $this->rpId();
-        $rp = PublicKeyCredentialRpEntity::create($this->config->get('WEBAUTHN_RP_NAME', 'Budget') ?? 'Budget', $rpId);
+        $this->requireVault($auth);
+        $this->recentAuth->requireRecentInteractiveSession($auth);
+        $input = WebAuthnRelyingParty::binary($request->input('prf_input'), 'prf_input', 32, 32);
+        $challenge = random_bytes(32);
+        $rp = $this->relyingParty->rpEntity();
         $displayName = trim((string) ($auth->user['display_name'] ?? ''));
         if ($displayName === '') {
             $displayName = trim((string) ($auth->user['email'] ?? '')) ?: 'Budget user';
@@ -64,19 +63,25 @@ final class QuickUnlockService
         $user = PublicKeyCredentialUserEntity::create($displayName, self::userHandle($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId)), $displayName);
         $extension = AuthenticationExtensions::create([PseudoRandomFunctionInputExtensionBuilder::create()->withInputs($input)->build()]);
         $options = PublicKeyCredentialCreationOptions::create($rp, $user, $challenge, [PublicKeyCredentialParameters::createPk(-7), PublicKeyCredentialParameters::createPk(-257)], AuthenticatorSelectionCriteria::create('platform', 'required', 'required'), PublicKeyCredentialCreationOptions::ATTESTATION_CONVEYANCE_PREFERENCE_NONE, [], 60000, $extension);
-        return $this->saveOptions($auth, self::PURPOSE_REG, null, $challenge, $options, ['prf_input'=>$this->b64($input)]);
+        return $this->saveOptions($auth, self::PURPOSE_REG, $options);
     }
 
-    public function registrationComplete(AuthContext $auth, Request $request, array $payload): array
+    public function registrationComplete(AuthContext $auth, array $payload): array
     {
-        $this->interactive($auth); $this->states->requireEncryptedAuthority($auth->userId()); $this->vaultRequired($auth->userId()); $this->recentAuth->requireRecentInteractiveSession($auth);
-        $challenge = $this->consume($auth, $payload, self::PURPOSE_REG); $options = $this->deserialize($challenge['options_json'], PublicKeyCredentialCreationOptions::class); $credential = $this->credential($payload);
-        try { if (!$credential->response instanceof AuthenticatorAttestationResponse) throw new \RuntimeException('Invalid attestation response'); $factory=$this->ceremonyFactory(); $record=AuthenticatorAttestationResponseValidator::create($factory->creationCeremony())->check($credential->response,$options,$this->rpId()); }
+        $this->requireVault($auth);
+        $this->recentAuth->requireRecentInteractiveSession($auth);
+        $challenge = $this->consume($auth, $payload, self::PURPOSE_REG); $options = $this->relyingParty->deserialize($challenge, PublicKeyCredentialCreationOptions::class); $credential = $this->relyingParty->credential($payload);
+        try { if (!$credential->response instanceof AuthenticatorAttestationResponse) throw new \RuntimeException('Invalid attestation response'); $factory=$this->relyingParty->ceremonyFactory(); $record=AuthenticatorAttestationResponseValidator::create($factory->creationCeremony())->check($credential->response,$options,$this->relyingParty->rpId()); }
         catch (Throwable) { throw new HttpException(422,'WEBAUTHN_VERIFICATION_FAILED','WebAuthn verification failed'); }
         $wrapped = isset($payload['wrapped_vault_key']) ? $this->wrappedKey($payload['wrapped_vault_key']) : null;
         $status = $wrapped === null ? 'pending' : 'active'; $quickId=Str::randomId('quick');
-        $recordJson = $this->serialize($record);
-        $prfInput = $this->binary($payload['prf_input'] ?? null, 'prf_input', 32, 32);
+        $recordJson = $this->relyingParty->serialize($record);
+        $prf = ($options->extensions['prf'] ?? null)?->value;
+        $prfInput = WebAuthnRelyingParty::binary($prf['eval']['first'] ?? null, 'prf_input', 32, 32);
+        if (array_key_exists('prf_input', $payload)
+            && !hash_equals($prfInput, WebAuthnRelyingParty::binary($payload['prf_input'], 'prf_input', 32, 32))) {
+            throw new HttpException(422, 'VALIDATION_ERROR', 'PRF input must match the registration options');
+        }
         (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $quickId, $credential, $recordJson, $record, $prfInput, $wrapped, $status): void {
             $userId = $auth->userId();
             $deviceId = $auth->deviceId ?: $auth->sessionId;
@@ -93,19 +98,18 @@ final class QuickUnlockService
         return ['quick_unlock_id' => $quickId, 'status' => $status, 'needs_activation' => $status === 'pending', 'profile_version' => self::PROFILE];
     }
 
-    public function assertionOptions(AuthContext $auth, Request $request): array
+    public function assertionOptions(AuthContext $auth): array
     {
-        $this->interactive($auth); $this->states->requireEncryptedAuthority($auth->userId()); $this->vaultRequired($auth->userId()); $rows=$this->repository->activeForDevice($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId)); if ($rows===[]) throw new HttpException(404,'QUICK_UNLOCK_NOT_ENROLLED','Quick Unlock is not enrolled on this device');
-        $challenge=random_bytes(32); $builder=PseudoRandomFunctionInputExtensionBuilder::create(); $allow=[]; foreach($rows as $row){$id=(string)$row['credential_id'];$record=$this->deserialize((string)$row['credential_record'],\Webauthn\CredentialRecord::class);$allow[]=$record->getPublicKeyCredentialDescriptor();$builder->withCredentialInputs($this->b64($id),(string)$row['prf_input']);}
-        $options=PublicKeyCredentialRequestOptions::create($challenge,$this->rpId(),$allow,'required',60000,AuthenticationExtensions::create([$builder->build()]));
-        return $this->saveOptions($auth,self::PURPOSE_ASSERT,null,$challenge,$options,[]);
+        $this->requireVault($auth);
+        $rows=$this->repository->activeForDevice($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId)); if ($rows===[]) throw new HttpException(404,'QUICK_UNLOCK_NOT_ENROLLED','Quick Unlock is not enrolled on this device');
+        $challenge=random_bytes(32); $builder=PseudoRandomFunctionInputExtensionBuilder::create(); $allow=[]; foreach($rows as $row){$id=(string)$row['credential_id'];$record=$this->relyingParty->deserialize((string)$row['credential_record'],\Webauthn\CredentialRecord::class);$allow[]=$record->getPublicKeyCredentialDescriptor();$builder->withCredentialInputs(WebAuthnRelyingParty::b64($id),(string)$row['prf_input']);}
+        $options=PublicKeyCredentialRequestOptions::create($challenge,$this->relyingParty->rpId(),$allow,'required',60000,AuthenticationExtensions::create([$builder->build()]));
+        return $this->saveOptions($auth, self::PURPOSE_ASSERT, $options);
     }
 
     public function status(AuthContext $auth): array
     {
-        $this->interactive($auth);
-        $this->states->requireEncryptedAuthority($auth->userId());
-        $this->vaultRequired($auth->userId());
+        $this->requireVault($auth);
         $rows = $this->repository->activeForDevice($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId));
         foreach ($rows as $row) {
             if ($row['status'] === 'active') {
@@ -115,16 +119,14 @@ final class QuickUnlockService
         return ['status' => 'not_enrolled', 'quick_unlock_id' => null, 'profile_version' => self::PROFILE];
     }
 
-    public function assertionComplete(AuthContext $auth, Request $request, array $payload): array
+    public function assertionComplete(AuthContext $auth, array $payload): array
     {
-        $this->interactive($auth);
+        $this->requireVault($auth);
         $userId = $auth->userId();
-        $this->states->requireEncryptedAuthority($userId);
-        $this->vaultRequired($userId);
         // Consume outside the transaction so a failed assertion cannot reuse its challenge.
         $challenge = $this->consume($auth, $payload, self::PURPOSE_ASSERT);
-        $credential = $this->credential($payload);
-        $options = $this->deserialize($challenge['options_json'], PublicKeyCredentialRequestOptions::class);
+        $credential = $this->relyingParty->credential($payload);
+        $options = $this->relyingParty->deserialize($challenge, PublicKeyCredentialRequestOptions::class);
 
         $transaction = new SessionTransaction($this->pdo);
         return $transaction->run(function () use ($transaction, $auth, $userId, $credential, $options, $payload): array {
@@ -139,15 +141,15 @@ final class QuickUnlockService
                 if (!$credential->response instanceof AuthenticatorAssertionResponse) {
                     throw new \RuntimeException('Invalid assertion response');
                 }
-                $record = $this->deserialize($row['credential_record'], \Webauthn\CredentialRecord::class);
-                $updated = AuthenticatorAssertionResponseValidator::create($this->ceremonyFactory()->requestCeremony())
-                    ->check($record, $credential->response, $options, $this->rpId(), $credential->response->userHandle);
+                $record = $this->relyingParty->deserialize($row['credential_record'], \Webauthn\CredentialRecord::class);
+                $updated = AuthenticatorAssertionResponseValidator::create($this->relyingParty->ceremonyFactory()->requestCeremony())
+                    ->check($record, $credential->response, $options, $this->relyingParty->rpId(), $credential->response->userHandle);
             } catch (Throwable) {
                 throw new HttpException(422, 'WEBAUTHN_VERIFICATION_FAILED', 'WebAuthn verification failed');
             }
 
             $id = (string) $row['quick_unlock_id'];
-            $updatedJson = $this->serialize($updated);
+            $updatedJson = $this->relyingParty->serialize($updated);
             $wrapped = (string) $row['wrapped_vault_key'];
             if ($row['status'] === 'pending') {
                 $wrapped = $this->wrappedKey($payload['wrapped_vault_key'] ?? null);
@@ -160,8 +162,8 @@ final class QuickUnlockService
                 'quick_unlock_id' => $id,
                 'profile_version' => self::PROFILE,
                 'status' => 'active',
-                'prf_input' => $this->b64((string) $row['prf_input']),
-                'wrapped_vault_key' => $this->b64($wrapped),
+                'prf_input' => WebAuthnRelyingParty::b64((string) $row['prf_input']),
+                'wrapped_vault_key' => WebAuthnRelyingParty::b64($wrapped),
             ];
         });
     }
@@ -215,20 +217,33 @@ final class QuickUnlockService
     }
 
     private function interactive(AuthContext $auth): void { if($auth->authType!=='session'||$auth->sessionId===null)throw new HttpException(403,'SESSION_REQUIRED','Interactive session required'); }
-    private function vaultRequired(int $userId): void { if($this->vaults->findByUser($userId)===null)throw new HttpException(409,'QUICK_UNLOCK_VAULT_REQUIRED','Initialize the Vault before enrolling Quick Unlock'); }
-    // Relying-party configuration and parsing live in App\Security\WebAuthnRelyingParty (shared with passkeys).
-    private function rpId(): string { return $this->relyingParty->rpId(); }
-    private function ceremonyFactory(): CeremonyStepManagerFactory { return $this->relyingParty->ceremonyFactory(); }
-    private function serialize(object $value): string { return $this->relyingParty->serialize($value); }
-    private function deserialize(string $json,string $class): object { return $this->relyingParty->deserialize($json,$class); }
-    private function credential(array $payload): PublicKeyCredential { return $this->relyingParty->credential($payload); }
-    private function saveOptions(AuthContext $auth,string $purpose,?string $quickId,string $challenge,object $options,array $meta): array { $json=$this->serialize($options);$ttl=$this->relyingParty->challengeTtl();$id=$this->repository->createChallenge($auth->userId(),(string)$auth->sessionId,$purpose,$quickId,$challenge,$json,gmdate('Y-m-d H:i:s',time()+$ttl));$out=json_decode($json,true,512,JSON_THROW_ON_ERROR);$out['challenge_id']=$id;return$out; }
-    private function consume(AuthContext $auth,array $payload,string $purpose): array { $id=(int)($payload['challenge_id']??0);$r=$this->repository->consumeChallenge($id,$auth->userId(),(string)$auth->sessionId,$purpose);if($r===null)throw new HttpException(422,'WEBAUTHN_CHALLENGE_INVALID','WebAuthn challenge is invalid or expired');return$r; }
-    private function binary(mixed $value,string $field,int $min,int $max): string { return WebAuthnRelyingParty::binary($value,$field,$min,$max); }
+    private function requireVault(AuthContext $auth): void
+    {
+        $this->interactive($auth);
+        $this->states->requireEncryptedAuthority($auth->userId());
+        if ($this->vaults->findByUser($auth->userId()) === null) {
+            throw new HttpException(409, 'QUICK_UNLOCK_VAULT_REQUIRED', 'Initialize the Vault before enrolling Quick Unlock');
+        }
+    }
+    private function saveOptions(AuthContext $auth, string $purpose, PublicKeyCredentialOptions $options): array
+    {
+        $json = $this->relyingParty->serialize($options);
+        $expiresAt = gmdate('Y-m-d H:i:s', time() + $this->relyingParty->challengeTtl());
+        $data = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
+        $data['challenge_id'] = $this->repository->createChallenge($auth->userId(), (string) $auth->sessionId, $purpose, $options->challenge, $json, $expiresAt);
+        return $data;
+    }
+
+    private function consume(AuthContext $auth, array $payload, string $purpose): string
+    {
+        $id = (int) ($payload['challenge_id'] ?? 0);
+        return $this->repository->consumeChallenge($id, $auth->userId(), (string) $auth->sessionId, $purpose)
+            ?? throw new HttpException(422, 'WEBAUTHN_CHALLENGE_INVALID', 'WebAuthn challenge is invalid or expired');
+    }
+
     private function wrappedKey(mixed $value): string
     {
         $bytes = VaultCryptoProfile::WRAPPED_KEY_BYTES;
-        return $this->binary($value, 'wrapped_vault_key', $bytes, $bytes);
+        return WebAuthnRelyingParty::binary($value, 'wrapped_vault_key', $bytes, $bytes);
     }
-    private function b64(string $v): string { return WebAuthnRelyingParty::b64($v); }
 }

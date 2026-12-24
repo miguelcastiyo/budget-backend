@@ -409,7 +409,6 @@ try {
     $quickRegistration = request('POST', $quickBase . '/registration/complete', [
         'challenge_id' => $quickOptions[1]['challenge_id'],
         'credential' => $quickAuthenticator->register($quickOptions[1]),
-        'prf_input' => $prfInput,
     ], $cookie, $csrf);
     expectStatus($quickRegistration, 201, 'Quick Unlock registration');
     $quickId = $quickRegistration[1]['quick_unlock_id'];
@@ -445,6 +444,21 @@ try {
     expectStatus($quickStatus, 200, 'active Quick Unlock status');
     check($quickStatus[1]['status'] === 'enrolled' && $quickStatus[1]['quick_unlock_id'] === $quickId, 'activated Quick Unlock credential was not reported');
 
+    $wrongInputAuthenticator = new SoftwareAuthenticator();
+    $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock replacement options for mismatched PRF input');
+    $wrongInput = request('POST', $quickBase . '/registration/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $wrongInputAuthenticator->register($quickOptions[1]),
+        'prf_input' => b64url(random_bytes(32)),
+        'wrapped_vault_key' => $wrapped,
+    ], $cookie, $csrf);
+    expectStatus($wrongInput, 422, 'reject replacement with mismatched PRF input');
+    check(($wrongInput[1]['error']['code'] ?? null) === 'VALIDATION_ERROR', 'mismatched PRF input was not rejected by validation');
+    $quickStatus = request('GET', $quickBase, null, $cookie);
+    expectStatus($quickStatus, 200, 'Quick Unlock status after mismatched replacement');
+    check($quickStatus[1]['quick_unlock_id'] === $quickId, 'mismatched PRF input retired the working credential');
+
     // A challenge issued to a valid session still requires a live session at completion.
     $secondCookie = $secondLogin[2];
     $secondCsrf = $secondLogin[1]['session']['csrf_token'];
@@ -468,7 +482,7 @@ try {
         new \App\Privacy\QuickUnlockRepository($quickConnection), new \App\Security\AuditLogger($quickConnection)
     );
     try {
-        $quickService->assertionComplete($inFlightAuth, $quickRequest, $quickPayload);
+        $quickService->assertionComplete($inFlightAuth, $quickPayload);
         throw new RuntimeException('Quick Unlock completion did not recheck the acting session');
     } catch (\App\Http\HttpException $error) {
         check($error->status === 401, 'Quick Unlock completion did not reject the revoked session');
