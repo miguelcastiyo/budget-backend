@@ -5,27 +5,26 @@
 Use `/api/v1/health` for process health and `/api/v1/ready` for dependency and
 readiness checks. Production requires PHP 8.3, PHP-FPM, Composer 2, MariaDB,
 and Nginx. Composer is installed system-wide on the Lightsail host; the
-deployment user owns the application files and does not run normal Composer
-installs with `sudo`.
+deployment user owns the application files and runs Composer as that user.
 
-The existing deployment script reconstructs the exact committed dependency set
-before any database or runtime change:
+Pushes to `main` trigger [Deploy Backend Production](../.github/workflows/deploy-production.yml).
+The workflow runs the same Composer audit, HTTP tests, and authentication
+regressions as pull request CI on PHP 8.3 before connecting to Lightsail over
+SSH. It deploys the tested commit even if a newer commit reaches `main`
+during validation. The workflow uses the existing `production` environment,
+SSH secrets, and optional `APP_DIR` variable.
+
+The deploy script installs the committed dependencies, checks platform
+requirements, migrates the database, reloads PHP-FPM, and verifies health
+and readiness. For a manual deployment of a specific tested commit, run this
+as the deploy user on Lightsail:
 
 ```bash
-git pull --ff-only origin main
-composer install --no-dev --prefer-dist --optimize-autoloader --no-interaction
-composer check-platform-reqs --no-dev
-test -f vendor/autoload.php
-php scripts/migrate.php
-sudo systemctl reload php8.3-fpm
-curl https://api-budget.miguelcastillo.info/api/v1/health
-curl https://api-budget.miguelcastillo.info/api/v1/ready
+cd /var/www/budget-backend
+DEPLOY_SHA=YOUR_TESTED_COMMIT_SHA bash scripts/deploy_production.sh
 ```
 
-Any Composer, platform, autoload, migration, or PHP-FPM failure stops the
-deployment before the health checks. The script never runs `composer update`
-and never uses `--ignore-platform-reqs`. Keep
-`openapi.yaml`, `schema.sql`, and migration files aligned in the same change
+Keep `openapi.yaml`, `schema.sql`, and migration files aligned in the same change
 when an API or database contract changes.
 
 ### Rollback dependency set
@@ -41,6 +40,106 @@ test -f vendor/autoload.php
 
 Both `composer.json` and `composer.lock` are versioned. Never manually edit
 `vendor/` and never run `composer update` during rollback.
+
+## Security updates
+
+### Composer dependencies
+
+Use [Composer 2](https://getcomposer.org/download/) locally to audit the
+committed dependencies and update the packages named in an advisory. For
+example, to update Symfony Serializer within the project's PHP constraints:
+
+```bash
+bash scripts/composer_security.sh check
+bash scripts/composer_security.sh update symfony/serializer
+git diff -- composer.json composer.lock
+php scripts/test_all.php
+```
+
+Commit the lockfile and open a pull request. CI audits it again, and merging
+to `main` deploys the tested lockfile automatically. In the GitHub repository
+settings, enable the dependency graph, Dependabot alerts, and Dependabot
+security updates so advisories can open a pull request even between pushes.
+The Dependabot configuration limits its Composer pull requests to security
+updates. [GitHub setup guide](https://docs.github.com/en/code-security/how-tos/secure-your-supply-chain/secure-your-dependencies/configure-security-updates)
+
+### Local PHP on macOS
+
+For the current Homebrew PHP 8.5 setup, use the versioned formula to stay on
+8.5 when Homebrew's default PHP moves to a newer branch. Use `brew install`
+on the first run and `brew upgrade` thereafter. Add the formula's `bin`
+directory to your shell startup file if you want this version in new shells.
+Use `php@8.3` in the same commands for parity with production.
+
+```bash
+brew update
+if brew list --versions php@8.5 >/dev/null 2>&1; then
+  brew upgrade php@8.5
+else
+  brew install php@8.5
+fi
+export PATH="$(brew --prefix php@8.5)/bin:$PATH"
+php -v
+```
+
+### PHP on Lightsail
+
+The Lightsail host's package manager owns PHP security updates. First check
+the OS, package source, and installed CLI and FPM versions. These commands
+apply when the host uses Ubuntu and APT manages PHP 8.3.
+
+```bash
+cat /etc/os-release
+sudo apt-get update
+apt-cache policy php8.3-cli php8.3-fpm
+dpkg-query -W php8.3-cli php8.3-fpm
+```
+
+For Ubuntu 24.04 with Ubuntu's own PHP packages, Canonical fixed the December
+2026 advisories in package version `8.3.6-0ubuntu0.24.04.15`. Compare the APT
+package revision because Ubuntu backports fixes. If PHP comes from another
+repository, check that vendor's fixed package version and update policy.
+[Ubuntu security notice](https://ubuntu.com/security/notices/USN-9888-1)
+
+If a patched candidate is available, list all installed packages built from
+the `php8.3` source package, including installed modules such as MySQL and
+OPcache. Run the preview first, then apply the update during a maintenance
+window and verify PHP-FPM and the API.
+
+```bash
+mapfile -t php_packages < <(
+  dpkg-query -W -f='${db:Status-Abbrev}\t${source:Package}\t${binary:Package}\n' |
+    awk '$1 == "ii" && $2 == "php8.3" { print $3 }'
+)
+printf '%s\n' "${php_packages[@]}"
+apt-get -s install --only-upgrade "${php_packages[@]}"
+```
+
+In the same Bash shell, after reviewing the preview:
+
+```bash
+sudo apt-get install --only-upgrade "${php_packages[@]}"
+dpkg-query -W "${php_packages[@]}"
+systemctl is-active php8.3-fpm
+curl -fsS https://api-budget.miguelcastillo.info/api/v1/health
+curl -fsS https://api-budget.miguelcastillo.info/api/v1/ready
+```
+
+Enable ongoing Ubuntu security updates once as a host administrator. Select
+Yes when prompted to enable automatic updates and confirm
+that the dry run includes the origin that provides PHP. Review
+`Unattended-Upgrade::Automatic-Reboot` and schedule any required server
+reboots during maintenance. The production deploy key needs only its
+existing deployment permissions.
+[Ubuntu automatic updates guide](https://ubuntu.com/server/docs/how-to/software/automatic-updates/)
+
+```bash
+sudo apt-get install unattended-upgrades
+sudo dpkg-reconfigure --priority=low unattended-upgrades
+sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+systemctl list-timers apt-daily.timer apt-daily-upgrade.timer
+sudo unattended-upgrade --dry-run --debug
+```
 
 ## Monitoring
 

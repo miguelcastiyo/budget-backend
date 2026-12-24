@@ -5,60 +5,16 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 concurrency:
   group: backend-production
   cancel-in-progress: false
 
 jobs:
   validate:
-    runs-on: ubuntu-latest
-    services:
-      mysql:
-        image: mysql:8.0
-        env:
-          MYSQL_ROOT_PASSWORD: e2e_root_test_only
-          MYSQL_DATABASE: budget_backend_e2e_test
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping -h 127.0.0.1 -pe2e_root_test_only"
-          --health-interval=5s
-          --health-timeout=5s
-          --health-retries=20
-
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v4
-
-      - name: Set up PHP
-        uses: shivammathur/setup-php@v2
-        with:
-          php-version: "8.3"
-          extensions: openssl, mbstring, curl, pdo_mysql
-          coverage: none
-
-      - name: PHP syntax check
-        run: |
-          find src public scripts -name '*.php' -print0 | xargs -0 -n1 php -l
-
-      - name: Validate and install Composer dependencies
-        run: |
-          composer validate --strict --no-check-publish
-          composer install --no-interaction --prefer-dist
-
-      - name: Test
-        run: php scripts/test_all.php
-
-      - name: Test critical HTTP journeys
-        env:
-          MYSQL_PWD: e2e_root_test_only
-          BACKEND_E2E_TEST: "1"
-          DB_DSN: mysql:host=127.0.0.1;port=3306;dbname=budget_backend_e2e_test;charset=utf8mb4
-          DB_USER: root
-          DB_PASS: e2e_root_test_only
-        run: |
-          mysql --host=127.0.0.1 --user=root budget_backend_e2e_test < schema.sql
-          php scripts/test_http_e2e.php
+    uses: ./.github/workflows/ci.yml
 
   deploy:
     needs: validate
@@ -66,6 +22,11 @@ jobs:
     environment: production
 
     steps:
+      - name: Check out validated deployment script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
       - name: Load SSH key
         env:
           PROD_SSH_KEY: ${{ secrets.PROD_SSH_KEY }}
@@ -83,11 +44,15 @@ jobs:
           chmod 644 ~/.ssh/known_hosts
 
       - name: Deploy over SSH
+        shell: bash
         env:
           PROD_SSH_HOST: ${{ secrets.PROD_SSH_HOST }}
           PROD_SSH_USER: ${{ secrets.PROD_SSH_USER }}
           APP_DIR: ${{ vars.APP_DIR }}
         run: |
           TARGET_DIR="${APP_DIR:-/var/www/budget-backend}"
-          ssh -i ~/.ssh/id_ed25519 "${PROD_SSH_USER}@${PROD_SSH_HOST}" \
-            "APP_DIR='${TARGET_DIR}' BRANCH='main' bash '${TARGET_DIR}/scripts/deploy_production.sh'"
+          {
+            printf 'export APP_DIR=%q BRANCH=main DEPLOY_SHA=%q\n' "$TARGET_DIR" "$GITHUB_SHA"
+            cat scripts/deploy_production.sh
+          } | ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/id_ed25519 \
+            "${PROD_SSH_USER}@${PROD_SSH_HOST}" 'bash -s'

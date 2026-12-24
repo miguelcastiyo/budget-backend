@@ -291,7 +291,7 @@ Password and Google methods can be managed with recent authentication. Each acco
 - The frontend saves display mode and color theme changes to the account through `PATCH /me/preferences`.
 - API/model changes must update `openapi.yaml` in the same change set; `api_v1.md` is secondary human-readable backend context.
 - Contract/spec docs live in `openapi.yaml` (source of truth) and `api_v1.md`.
-- Production deployment and rollback steps live in [Backend operations](docs/operations.md).
+- See [Backend operations](docs/operations.md) for deployments, rollbacks, and PHP and Composer security updates.
 
 ### Tests
 

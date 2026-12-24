@@ -67,9 +67,28 @@ check_backend_health() {
 
 cd "$APP_DIR"
 
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  echo "Production checkout has tracked changes. Resolve them before deploying." >&2
+  exit 1
+fi
 git fetch origin "$BRANCH"
+
+target="$(git rev-parse FETCH_HEAD)"
+if [[ -n "${DEPLOY_SHA:-}" ]]; then
+  if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+    ! git merge-base --is-ancestor "$DEPLOY_SHA" "$target"; then
+    echo "Validated deployment commit is not on origin/$BRANCH: $DEPLOY_SHA" >&2
+    exit 1
+  fi
+  target="$DEPLOY_SHA"
+fi
+
 git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
+if ! git merge-base --is-ancestor HEAD "$target"; then
+  echo "Production checkout cannot fast-forward to $target" >&2
+  exit 1
+fi
+git merge --ff-only "$target"
 
 if ! command -v composer >/dev/null 2>&1; then
   echo "Composer 2 is required on the production host" >&2
