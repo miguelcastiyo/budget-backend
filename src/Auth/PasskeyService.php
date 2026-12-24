@@ -22,6 +22,7 @@ use Webauthn\AuthenticatorSelectionCriteria;
 use Webauthn\CredentialRecord;
 use Webauthn\PublicKeyCredential;
 use Webauthn\PublicKeyCredentialCreationOptions;
+use Webauthn\PublicKeyCredentialOptions;
 use Webauthn\PublicKeyCredentialParameters;
 use Webauthn\PublicKeyCredentialRequestOptions;
 use Webauthn\PublicKeyCredentialUserEntity;
@@ -78,7 +79,7 @@ final class PasskeyService
 
         // One random handle per user: authenticators replace a credential for the
         // same RP and handle, and the handle never reveals the user id or email.
-        $userHandle = $this->passkeys->userHandleForUser($auth->userId()) ?? random_bytes(32);
+        $userHandle = $existing[0]['user_handle'] ?? random_bytes(32);
         $email = trim((string) ($auth->user['email'] ?? ''));
         $displayName = trim((string) ($auth->user['display_name'] ?? '')) ?: ($email ?: 'Budget user');
         // user.name is the email so the passkey is distinguishable from the
@@ -101,7 +102,7 @@ final class PasskeyService
             $ttl * 1000
         );
 
-        return $this->saveOptions(self::PURPOSE_REGISTRATION, $auth->userId(), $auth->sessionId, $challenge, $options, $ttl);
+        return $this->saveOptions(self::PURPOSE_REGISTRATION, $auth->userId(), $auth->sessionId, $options, $ttl);
     }
 
     public function registrationComplete(AuthContext $auth, Request $request, array $payload): array
@@ -117,7 +118,7 @@ final class PasskeyService
 
         try {
             if (!$credential->response instanceof AuthenticatorAttestationResponse) throw new \RuntimeException('Invalid attestation response');
-            $options = $this->relyingParty->deserialize((string) $challenge['options_json'], PublicKeyCredentialCreationOptions::class);
+            $options = $this->relyingParty->deserialize($challenge, PublicKeyCredentialCreationOptions::class);
             $record = AuthenticatorAttestationResponseValidator::create($this->relyingParty->ceremonyFactory()->creationCeremony())
                 ->check($credential->response, $options, $this->relyingParty->rpId());
         } catch (Throwable) {
@@ -125,12 +126,9 @@ final class PasskeyService
         }
 
         $passkeyId = Str::randomId('pk');
-        (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $record, $passkeyId, $name): void {
+        return (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $request, $record, $passkeyId, $name): array {
             if ($this->passkeys->countForUser($auth->userId()) >= self::MAX_PER_USER) {
                 throw new HttpException(409, 'PASSKEY_LIMIT_REACHED', 'Remove a passkey before adding another');
-            }
-            if ($this->passkeys->credentialExists($record->publicKeyCredentialId)) {
-                throw new HttpException(409, 'PASSKEY_ALREADY_REGISTERED', 'This passkey is already registered');
             }
             $this->passkeys->insert([
                 'passkey_id' => $passkeyId,
@@ -152,12 +150,10 @@ final class PasskeyService
                 $passkeyId,
                 []
             );
+            $saved = $this->passkeys->findByCredentialId($record->publicKeyCredentialId)
+                ?? throw new HttpException(500, 'INTERNAL_ERROR', 'Passkey was not found after registration');
+            return $this->toApi($saved);
         });
-
-        foreach ($this->passkeys->listForUser($auth->userId()) as $row) {
-            if ((string) $row['passkey_id'] === $passkeyId) return $this->toApi($row);
-        }
-        throw new HttpException(500, 'INTERNAL_ERROR', 'Passkey was not found after registration');
     }
 
     public function delete(AuthContext $auth, Request $request, string $passkeyId): void
@@ -186,7 +182,7 @@ final class PasskeyService
         $challenge = random_bytes(32);
         $ttl = $this->signInChallengeTtl();
         $options = PublicKeyCredentialRequestOptions::create($challenge, $this->relyingParty->rpId(), [], 'required', $ttl * 1000);
-        return $this->saveOptions(self::PURPOSE_AUTHENTICATION, null, null, $challenge, $options, $ttl);
+        return $this->saveOptions(self::PURPOSE_AUTHENTICATION, null, null, $options, $ttl);
     }
 
     public function signIn(Request $request, array $payload): Response
@@ -216,7 +212,7 @@ final class PasskeyService
             if ($current === null || (int) $current['id'] !== (int) $row['id']) {
                 $this->signInFailed();
             }
-            $this->verifyAssertion($current, $credential, (string) $challenge['options_json'], null);
+            $this->verifyAssertion($current, $credential, $challenge, null);
             $session = $this->sessions->create($userId, $clientType, $request);
             $this->audit->record(
                 $request,
@@ -243,7 +239,7 @@ final class PasskeyService
         $ttl = $this->relyingParty->challengeTtl();
         $allow = array_map(fn(array $row) => $this->record($row)->getPublicKeyCredentialDescriptor(), $rows);
         $options = PublicKeyCredentialRequestOptions::create($challenge, $this->relyingParty->rpId(), $allow, 'required', $ttl * 1000);
-        return $this->saveOptions(self::PURPOSE_REAUTHENTICATION, $auth->userId(), $auth->sessionId, $challenge, $options, $ttl);
+        return $this->saveOptions(self::PURPOSE_REAUTHENTICATION, $auth->userId(), $auth->sessionId, $options, $ttl);
     }
 
     /** Consume the challenge before the transaction so a failed assertion cannot reuse it. */
@@ -256,7 +252,7 @@ final class PasskeyService
         if ($challenge === null || !$credential->response instanceof AuthenticatorAssertionResponse) {
             throw new HttpException(401, 'REAUTH_VERIFICATION_FAILED', 'Account verification failed');
         }
-        return [$credential, (string) $challenge['options_json']];
+        return [$credential, $challenge];
     }
 
     /** The caller holds the account and session locks until the proof commits. */
@@ -295,11 +291,11 @@ final class PasskeyService
         return $record;
     }
 
-    private function saveOptions(string $purpose, ?int $userId, ?string $sessionId, string $challenge, object $options, int $ttl): array
+    private function saveOptions(string $purpose, ?int $userId, ?string $sessionId, PublicKeyCredentialOptions $options, int $ttl): array
     {
         $json = $this->relyingParty->serialize($options);
         $challengeId = Str::randomId('pkc');
-        $this->passkeys->createChallenge($challengeId, $purpose, $userId, $sessionId, $challenge, $json, gmdate('Y-m-d H:i:s', time() + $ttl));
+        $this->passkeys->createChallenge($challengeId, $purpose, $userId, $sessionId, $options->challenge, $json, gmdate('Y-m-d H:i:s', time() + $ttl));
         $out = json_decode($json, true, 512, JSON_THROW_ON_ERROR);
         $out['challenge_id'] = $challengeId;
         return $out;

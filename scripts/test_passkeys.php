@@ -46,7 +46,20 @@ putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('WEBAUTHN_CHALLENGE_TTL_SECONDS=60');
 putenv('PASSKEY_SIGNIN_CHALLENGE_TTL_SECONDS=300');
 
-$pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]);
+$pdo = new class($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC, PDO::ATTR_EMULATE_PREPARES => false]) extends PDO {
+    public ?Closure $afterCommit = null;
+
+    public function commit(): bool
+    {
+        $committed = parent::commit();
+        $callback = $this->afterCommit;
+        $this->afterCommit = null;
+        if ($committed) {
+            $callback?->__invoke();
+        }
+        return $committed;
+    }
+};
 $pdo->exec("SET time_zone = '+00:00'");
 $config = Config::load(dirname(__DIR__));
 $userIds = [];
@@ -130,7 +143,7 @@ try {
     check(preg_match('/^pk_[a-f0-9]{20}$/', $created['passkey_id']) === 1, 'passkey id format');
     check($created['name'] === 'iPhone' && $created['synced'] === true && $created['last_used_at'] === null, 'registered passkey shape: ' . json_encode($created));
     $listed = $service->list($aliceCtx);
-    check(count($listed['passkeys']) === 1 && $listed['passkeys'][0]['passkey_id'] === $created['passkey_id'] && $listed['max_passkeys'] === 10, 'list after registration');
+    check($listed['passkeys'] === [$created] && $listed['max_passkeys'] === 10, 'registration response differs from saved passkey metadata');
     check(!str_contains(json_encode($listed), SoftwareAuthenticator::b64($phone->credentialId)), 'list exposes the credential id');
 
     // 3. Challenges are single-use and bound to the session; bad origins fail.
@@ -139,6 +152,7 @@ try {
     check(count($second['excludeCredentials']) === 1 && $second['excludeCredentials'][0]['id'] === SoftwareAuthenticator::b64($phone->credentialId), 'existing passkey is not excluded');
     check($second['user']['id'] === $options['user']['id'], 'user handle changed between passkeys');
     fails(fn() => $service->registrationComplete($aliceCtx, $aliceRequest('/me/passkeys/registration/complete'), ['challenge_id' => $second['challenge_id'], 'credential' => $phone->register($second)]), 409, 'PASSKEY_ALREADY_REGISTERED', 'duplicate credential');
+    check($service->list($aliceCtx) === $listed, 'duplicate registration changed the existing passkey');
     $laptop = new SoftwareAuthenticator('localhost', 'http://localhost:3000', false);
     $third = $service->registrationOptions($aliceCtx);
     fails(fn() => $service->registrationComplete($aliceCtx, $aliceRequest('/me/passkeys/registration/complete'), ['challenge_id' => $third['challenge_id'], 'credential' => $laptop->register($third, ['origin' => 'https://evil.example'])]), 422, 'WEBAUTHN_VERIFICATION_FAILED', 'registration from a foreign origin');
@@ -248,6 +262,20 @@ try {
     $afterDelete = $service->signInOptions();
     fails(fn() => $service->signIn($anon, ['challenge_id' => $afterDelete['challenge_id'], 'credential' => $phone->assert($afterDelete)]), 401, PasskeyService::NOT_RECOGNIZED, 'sign-in with a removed passkey');
     check(count($service->list($aliceCtx)['passkeys']) === 1, 'list after removal');
+
+    // A removal immediately after commit must not turn the completed registration into a 500.
+    $newKey = new SoftwareAuthenticator();
+    $newOptions = $service->registrationOptions($bobCtx);
+    $passkeys = new PasskeyRepository($pdo);
+    $removedId = null;
+    $pdo->afterCommit = static function () use ($passkeys, $bob, $newKey, &$removedId): void {
+        $registered = $passkeys->findByCredentialId($newKey->credentialId);
+        check($registered !== null, 'registration did not commit before concurrent removal');
+        $removedId = (string) $registered['passkey_id'];
+        check($passkeys->delete($bob['id'], $removedId), 'could not simulate removal after registration commit');
+    };
+    $registered = $service->registrationComplete($bobCtx, $anon, ['challenge_id' => $newOptions['challenge_id'], 'credential' => $newKey->register($newOptions)]);
+    check($registered['passkey_id'] === $removedId && $passkeys->findByCredentialId($newKey->credentialId) === null, 'registration did not preserve its committed response after removal');
 
     // 8. Cap of 10 passkeys per user.
     $carol = createUser($pdo, 'carol'); $userIds[] = $carol['id'];

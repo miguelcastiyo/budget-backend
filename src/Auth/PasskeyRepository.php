@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Auth;
 
+use App\Http\HttpException;
 use PDO;
+use PDOException;
 
 /** Storage for passkey sign-in credentials and their single-use ceremony challenges. */
 final class PasskeyRepository
@@ -28,15 +30,6 @@ final class PasskeyRepository
         return (int) $stmt->fetchColumn();
     }
 
-    /** The user's existing WebAuthn user handle, so all of a user's passkeys share one. */
-    public function userHandleForUser(int $userId): ?string
-    {
-        $stmt = $this->pdo->prepare('SELECT user_handle FROM passkey_credentials WHERE user_id = :user_id ORDER BY id ASC LIMIT 1');
-        $stmt->execute([':user_id' => $userId]);
-        $value = $stmt->fetchColumn();
-        return is_string($value) ? $value : null;
-    }
-
     public function findByCredentialId(string $credentialId, bool $forUpdate = false): ?array
     {
         $stmt = $this->pdo->prepare('SELECT * FROM passkey_credentials WHERE credential_id = :credential_id LIMIT 1' . ($forUpdate ? ' FOR UPDATE' : ''));
@@ -44,11 +37,6 @@ final class PasskeyRepository
         $stmt->execute();
         $row = $stmt->fetch();
         return is_array($row) ? $row : null;
-    }
-
-    public function credentialExists(string $credentialId): bool
-    {
-        return $this->findByCredentialId($credentialId) !== null;
     }
 
     /** @param array{passkey_id:string,user_id:int,credential_id:string,credential_record:string,signature_counter:int,user_handle:string,name:string,backup_eligible:bool,backed_up:bool} $data */
@@ -67,7 +55,14 @@ final class PasskeyRepository
         $stmt->bindValue(':name', $data['name']);
         $stmt->bindValue(':backup_eligible', $data['backup_eligible'] ? 1 : 0, PDO::PARAM_INT);
         $stmt->bindValue(':backed_up', $data['backed_up'] ? 1 : 0, PDO::PARAM_INT);
-        $stmt->execute();
+        try {
+            $stmt->execute();
+        } catch (PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0) === 1062 && str_contains((string) ($error->errorInfo[2] ?? ''), 'uq_passkey_credential_id')) {
+                throw new HttpException(409, 'PASSKEY_ALREADY_REGISTERED', 'This passkey is already registered');
+            }
+            throw $error;
+        }
     }
 
     public function recordUse(string $passkeyId, string $credentialRecord, int $counter, bool $backedUp): void
@@ -107,10 +102,10 @@ final class PasskeyRepository
     }
 
     /**
-     * Atomically marks a live challenge used and returns it; null when it is
+     * Atomically marks a live challenge used and returns its options; null when it is
      * unknown, expired, already used, or bound to another user/session/purpose.
      */
-    public function consumeChallenge(string $challengeId, string $purpose, ?int $userId, ?string $sessionId): ?array
+    public function consumeChallenge(string $challengeId, string $purpose, ?int $userId, ?string $sessionId): ?string
     {
         $sql = 'UPDATE passkey_challenges SET consumed_at = UTC_TIMESTAMP()
                 WHERE challenge_id = :challenge_id AND purpose = :purpose AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP()';
@@ -128,9 +123,9 @@ final class PasskeyRepository
             return null;
         }
 
-        $lookup = $this->pdo->prepare('SELECT * FROM passkey_challenges WHERE challenge_id = :challenge_id LIMIT 1');
+        $lookup = $this->pdo->prepare('SELECT options_json FROM passkey_challenges WHERE challenge_id = :challenge_id');
         $lookup->execute([':challenge_id' => $challengeId]);
-        $row = $lookup->fetch();
-        return is_array($row) ? $row : null;
+        $json = $lookup->fetchColumn();
+        return $json === false ? null : (string) $json;
     }
 }

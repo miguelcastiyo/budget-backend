@@ -838,7 +838,8 @@ Challenges are single use. Sign-in challenges last
 `401 PASSKEY_NOT_RECOGNIZED` (for example the Quick Unlock credential was
 picked). Registration failures are `422 WEBAUTHN_CHALLENGE_INVALID` or
 `422 WEBAUTHN_VERIFICATION_FAILED`; `409 PASSKEY_ALREADY_REGISTERED` and
-`409 PASSKEY_LIMIT_REACHED` (10 per user) are conflicts.
+`409 PASSKEY_LIMIT_REACHED` (10 per user) are conflicts. A duplicate registration
+leaves the existing passkey in place.
 
 `GET /api/v1/me/devices` lists coarse device metadata grouped by the opaque
 client-generated `device_id`. A device is `active` when it has an unexpired,
