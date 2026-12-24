@@ -89,8 +89,20 @@ final class ProfileController
     public function getSetupStatus(Request $request): Response
     {
         $ctx = $this->auth->requireAuth($request);
+        $preferences = UserProfileRules::normalizePreferences($ctx->user['user_preferences'] ?? null);
 
-        return Response::json($this->buildSetupStatus($ctx->userId()));
+        return Response::json([
+            // Financial setup progress is owned by the encrypted client domain.
+            'budget_profile_complete' => true,
+            'has_transactions' => true,
+            'has_recurring_expenses' => true,
+            'has_imported_data' => true,
+            'first_transaction_added' => true,
+            'first_recurring_expense_added' => true,
+            'first_import_completed' => true,
+            'onboarding_dismissed' => $preferences['onboarding']['dismissed'],
+            'recommended_next_action' => 'none',
+        ]);
     }
 
     public function updateOnboardingState(Request $request): Response
@@ -561,27 +573,6 @@ final class ProfileController
                 ]);
             }
         }
-    }
-
-    /** @return array<string,mixed> */
-    private function buildSetupStatus(int $userId): array
-    {
-        $preferences = $this->fetchPreferences($userId);
-        $onboardingDismissed = (bool) ($preferences['onboarding']['dismissed'] ?? false);
-
-        return [
-            // These fields remain for account UI compatibility, but the
-            // financial facts are owned by the encrypted client domain.
-            'budget_profile_complete' => true,
-            'has_transactions' => true,
-            'has_recurring_expenses' => true,
-            'has_imported_data' => true,
-            'first_transaction_added' => true,
-            'first_recurring_expense_added' => true,
-            'first_import_completed' => true,
-            'onboarding_dismissed' => $onboardingDismissed,
-            'recommended_next_action' => 'none',
-        ];
     }
 
     private function fmt(string $value): string
