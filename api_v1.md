@@ -129,11 +129,23 @@ proof returns `403 RECENT_AUTH_REQUIRED` for guarded operations.
 Use `POST /auth/sessions/google/options` before Google sign-in or invitation
 acceptance to obtain a five-minute `challenge_id`, `nonce`, and `expires_at`.
 For Google reauthentication, obtain the challenge from the authenticated
-`POST /auth/sessions/reauth/google/options` endpoint instead. Pass the nonce and
-request `auth_time` in Google Identity Services, then submit the challenge ID
-with the Google ID token. Google sign-in with valid identity and missing or
-older authentication evidence still establishes an ordinary session.
-Google confirmation with insufficient evidence returns `403 GOOGLE_REAUTH_REQUIRED`.
+`POST /auth/sessions/reauth/google/options` endpoint instead. Pass the nonce to
+Google Identity Services, then submit the challenge ID with the Google ID token.
+
+Google recency is judged by the challenge, not by the token's `auth_time`.
+Google sets `auth_time` to the user's last Google Account sign-in on the device,
+which is often weeks old, and offers no way to force a fresh one. A Google token
+counts as recent authentication when its challenge is unexpired, unused, bound
+to the same session (or, for sign-in, to no session), and matches the token's
+`nonce`, and when the token's `iat` is no earlier than the challenge's creation
+(within `GOOGLE_ID_TOKEN_CLOCK_SKEW_SECONDS`). The proof then lasts
+`RECENT_AUTH_WINDOW_SECONDS` from verification. Each challenge can be used once.
+
+Google sign-in without a challenge, or with a token whose `iat` predates its
+challenge, still establishes an ordinary session without proof. Google
+reauthentication with a missing, expired, reused, or mismatched challenge, or
+with such a token, returns `403 GOOGLE_REAUTH_REQUIRED`; request a new challenge
+and retry.
 An invalid reauthentication credential returns `401 REAUTH_VERIFICATION_FAILED`.
 Clients should keep the underlying session for that credential error and
 keep the pending action available while the user retries.

@@ -60,7 +60,8 @@ function b64url(string $bytes): string { return rtrim(strtr(base64_encode($bytes
 function googleToken(OpenSSLAsymmetricKey $key, string $subject, string $email, array $claims = []): string
 {
     $header = b64url(json_encode(['alg' => 'RS256', 'typ' => 'JWT', 'kid' => 'test-kid']));
-    $payload = b64url(json_encode(['iss' => 'https://accounts.google.com', 'aud' => 'test-client-id.apps.googleusercontent.com', 'sub' => $subject, 'email' => $email, 'email_verified' => true, 'iat' => time(), 'exp' => time() + 600] + $claims));
+    // Test claims override the defaults; a null claim is sent as JSON null (treated as absent).
+    $payload = b64url(json_encode($claims + ['iss' => 'https://accounts.google.com', 'aud' => 'test-client-id.apps.googleusercontent.com', 'sub' => $subject, 'email' => $email, 'email_verified' => true, 'iat' => time(), 'exp' => time() + 600]));
     openssl_sign($header . '.' . $payload, $signature, $key, OPENSSL_ALGO_SHA256);
     return $header . '.' . $payload . '.' . b64url($signature);
 }
@@ -143,15 +144,55 @@ try {
             'google_id_token' => googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail, $claims),
         ])
     );
-    $stale = $getChallenge();
-    fails(fn() => $finish($stale, ['nonce' => $stale['nonce'], 'auth_time' => time() - 3600]), 403, 'GOOGLE_REAUTH_REQUIRED', 'stale provider authentication');
-    $fresh = $getChallenge();
-    $qualified = $finish($fresh, ['nonce' => $fresh['nonce'], 'auth_time' => time() - 60]);
-    check($qualified->status === 200 && preg_match('/^sid_recent=[a-f0-9]{64};/', $qualified->headers['Set-Cookie'][0] ?? '') === 1,
-        'recent Google authentication did not issue proof');
-    $deadline = $pdo->prepare('SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), recent_auth_expires_at) FROM user_sessions WHERE session_id = ?');
-    $deadline->execute([explode('.', $sid[1], 2)[0]]);
-    check(abs((int) $deadline->fetchColumn() - 840) <= 5, 'Google proof deadline was not based on provider authentication time');
+    // Google's auth_time is the last Google Account sign-in on the device, often weeks old.
+    // Recency comes from the fresh, nonce-bound, single-use challenge instead.
+    $weeksAgo = time() - 30 * 86400;
+    $proofDeadline = static function () use ($pdo, $sid): int {
+        $deadline = $pdo->prepare('SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), recent_auth_expires_at) FROM user_sessions WHERE session_id = ?');
+        $deadline->execute([explode('.', $sid[1], 2)[0]]);
+        return (int) $deadline->fetchColumn();
+    };
+    $issuesProof = static fn(App\Http\Response $response): bool => $response->status === 200
+        && preg_match('/^sid_recent=[a-f0-9]{64};/', $response->headers['Set-Cookie'][0] ?? '') === 1;
+    $longSignedIn = $getChallenge();
+    check($issuesProof($finish($longSignedIn, ['nonce' => $longSignedIn['nonce'], 'auth_time' => $weeksAgo])),
+        'Google confirmation with an old auth_time did not issue proof');
+    check(abs($proofDeadline() - 900) <= 5, 'Google proof deadline was not based on verification time');
+    fails(fn() => $finish($longSignedIn, ['nonce' => $longSignedIn['nonce']]), 403, 'GOOGLE_REAUTH_REQUIRED', 'reused Google challenge');
+    $noAuthTime = $getChallenge();
+    check($issuesProof($finish($noAuthTime, ['nonce' => $noAuthTime['nonce']])), 'Google confirmation without auth_time did not issue proof');
+
+    $challenge = $getChallenge();
+    fails(fn() => $finish($challenge, []), 403, 'GOOGLE_REAUTH_REQUIRED', 'Google token without a nonce');
+    fails(fn() => $finish($challenge, ['nonce' => str_repeat('0', 64)]), 403, 'GOOGLE_REAUTH_REQUIRED', 'Google token with another nonce');
+    $challenge = $getChallenge();
+    fails(fn() => $finish($challenge, ['nonce' => $challenge['nonce'], 'iat' => time() - 3600]), 403, 'GOOGLE_REAUTH_REQUIRED', 'Google token issued before the challenge');
+    $challenge = $getChallenge();
+    fails(fn() => $finish($challenge, ['nonce' => $challenge['nonce'], 'iat' => null]), 403, 'GOOGLE_REAUTH_REQUIRED', 'Google token without iat');
+    $challenge = $getChallenge();
+    $pdo->prepare('UPDATE google_session_challenges SET expires_at = DATE_SUB(UTC_TIMESTAMP(), INTERVAL 1 SECOND) WHERE challenge_id = ?')
+        ->execute([$challenge['challenge_id']]);
+    fails(fn() => $finish($challenge, ['nonce' => $challenge['nonce']]), 403, 'GOOGLE_REAUTH_REQUIRED', 'expired Google challenge');
+    $signInChallenge = $issuer->googleChallenges()->create(null);
+    fails(fn() => $finish($signInChallenge, ['nonce' => $signInChallenge['nonce']]), 403, 'GOOGLE_REAUTH_REQUIRED', 'sign-in challenge used for reauthentication');
+
+    // A challenged sign-in is interactive even when Google's auth_time is old, so a
+    // Google-only account can finish onboarding without a separate confirmation.
+    $googleSignIn = static fn(array $challenge, array $claims): App\Http\Response => $controller->googleSignIn(new Request(
+        'POST', '/api/v1/auth/sessions/google', json_encode([
+            'google_id_token' => googleToken($signingKey, "sub-linked-{$suffix}", $linkedEmail, $claims),
+            'challenge_id' => $challenge['challenge_id'], 'client_type' => 'web',
+        ], JSON_THROW_ON_ERROR), [], [], [], [], ['User-Agent' => 'google-signin-test', 'Origin' => 'http://localhost:3000', 'Content-Type' => 'application/json']
+    ));
+    $challenge = $issuer->googleChallenges()->create(null);
+    $interactive = $googleSignIn($challenge, ['nonce' => $challenge['nonce'], 'auth_time' => $weeksAgo]);
+    check($interactive->status === 200 && preg_match('/^sid_recent=[a-f0-9]{64};/', $interactive->headers['Set-Cookie'][1] ?? '') === 1,
+        'challenged Google sign-in with an old auth_time did not issue proof');
+    $challenge = $issuer->googleChallenges()->create(null);
+    $ordinary = $googleSignIn($challenge, ['nonce' => $challenge['nonce'], 'iat' => time() - 3600]);
+    check($ordinary->status === 200 && str_starts_with($ordinary->headers['Set-Cookie'][1] ?? '', 'sid_recent=;'),
+        'Google sign-in with a token older than its challenge issued proof');
+    fails(fn() => $googleSignIn($challenge, ['nonce' => $challenge['nonce']]), 403, 'GOOGLE_REAUTH_REQUIRED', 'reused sign-in challenge');
 
     // 2. An unlinked Google account without an invite is rejected.
     fails(fn() => signIn($controller, googleToken($signingKey, "sub-stranger-{$suffix}", "google-stranger-{$suffix}@example.test")), 401, 'UNAUTHENTICATED', 'unlinked Google account without invite');
@@ -200,7 +241,7 @@ try {
     $challenge = $issuer->googleChallenges()->create(null);
     $photo = 'https://example.test/avatar.png';
     $accepted = $acceptGoogle($dedicatedInvite, googleToken($signingKey, $subject, $email, [
-        'name' => 'Provider Display Name', 'picture' => $photo, 'nonce' => $challenge['nonce'], 'auth_time' => time(),
+        'name' => 'Provider Display Name', 'picture' => $photo, 'nonce' => $challenge['nonce'], 'auth_time' => time() - 30 * 86400,
     ]), ['challenge_id' => $challenge['challenge_id']]);
     $acceptedUser = json_decode($accepted->body, true)['user'];
     $dedicatedUser = (int) $acceptedUser['id'];

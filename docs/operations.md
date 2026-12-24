@@ -113,20 +113,38 @@ switch.
 3. Deploy the client updates with the additive backend. An explicit
    `SESSION_HARDENING_ENFORCED=0` temporarily permits the previous recent-auth
    checks and browser sign-in contract during a coordinated rollout. Confirm
-   that the staging Google client can deliver the signed `auth_time` claim
-   using Google Identity Services and that stale evidence leaves routine
-   sign-in available. Verify password and passkey confirmation, native proof
+   that the staging Google client returns the challenge `nonce` in the ID
+   token. Verify password, passkey and Google confirmation, native proof
    headers, and Google-only onboarding before restoring enforcement.
 4. Enable `SESSION_HARDENING_ENFORCED=1` and monitor aggregated sign-in latency,
    auth 401 and 403 rates, and Google confirmation failures. Existing sessions
    can keep working for ordinary requests and may require confirmation at
    their first sensitive action. Keep the additive migration during rollback.
 
-Provider evidence is requested with the Google Identity Services
-`essential_claims` setting. Enable the authentication-time claim for the
-staging and production OAuth clients and verify Google-only guidance on both
-desktop and mobile. See [Google's security bundle](https://developers.google.com/identity/siwg/security-bundle).
-Keep both session credentials, nonce values, and Google tokens out of logs.
+### Google recent authentication
+
+Google confirmation counts as recent authentication when the ID token carries
+the nonce of a fresh, single-use challenge bound to the session, and its `iat`
+is no earlier than the challenge (see `GoogleSessionChallenge`). The backend
+does not use Google's `auth_time` claim. Google sets it to the user's last
+Google Account sign-in on that device or browser, not to the Sign in with Google
+tap, and Google does not support forced reauthentication. Checking it locked
+out Google-only accounts on any device signed into Google for longer than
+`RECENT_AUTH_WINDOW_SECONDS`. See
+[Google's security bundle](https://developers.google.com/identity/siwg/security-bundle).
+
+Security trade-off: Google confirmation proves that someone at a browser with a
+live Google session for the account completed a Google ceremony for this Budget
+session within the challenge lifetime. It still stops a stolen Budget session
+token used elsewhere and replay of an old Google token. It does not stop someone
+who holds an unlocked device that is already signed into Google. Financial data
+still needs the Vault passphrase or Quick Unlock to decrypt.
+
+When investigating `GOOGLE_REAUTH_REQUIRED`, check for an expired or reused
+challenge (more than five minutes between options and submission, or a retry
+with the same challenge) and for server clock drift beyond
+`GOOGLE_ID_TOKEN_CLOCK_SKEW_SECONDS`. Keep both session credentials, nonce
+values, and Google tokens out of logs.
 
 ## Data retention prune
 

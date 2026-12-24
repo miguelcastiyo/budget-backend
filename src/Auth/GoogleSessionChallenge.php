@@ -9,8 +9,20 @@ use App\Http\HttpException;
 use App\Support\Str;
 use PDO;
 
+/**
+ * Single-use, nonce-bound challenges for Google sign-in and Google reauthentication.
+ *
+ * Google recency is judged by the challenge, not by the token's auth_time claim.
+ * Google sets auth_time to the user's last Google Account sign-in on the device,
+ * often weeks ago, and offers no way to force a fresh one. A token that carries
+ * this challenge's nonce was minted for this request (and, for reauth, this
+ * session) within the challenge's lifetime, so verification time is the
+ * authentication time.
+ */
 final class GoogleSessionChallenge
 {
+    public const TTL_SECONDS = 300;
+
     public function __construct(private readonly PDO $pdo, private readonly Config $config)
     {
     }
@@ -19,7 +31,7 @@ final class GoogleSessionChallenge
     {
         $id = Str::randomId('gsc');
         $nonce = Str::randomHex(32);
-        $expiresAt = gmdate('Y-m-d H:i:s', time() + 300);
+        $expiresAt = gmdate('Y-m-d H:i:s', time() + self::TTL_SECONDS);
         $insert = $this->pdo->prepare(
             'INSERT INTO google_session_challenges (challenge_id, nonce_hash, session_id, expires_at)
              VALUES (:id, :nonce, :session_id, :expires_at)'
@@ -53,17 +65,21 @@ final class GoogleSessionChallenge
             throw new HttpException(403, 'GOOGLE_REAUTH_REQUIRED', 'Start a new Google confirmation');
         }
 
-        $authenticatedAt = $identity['auth_time'] ?? null;
+        $expiry = $this->pdo->prepare('SELECT expires_at FROM google_session_challenges WHERE challenge_id = :id');
+        $expiry->execute([':id' => $id]);
+        $stored = $expiry->fetchColumn();
+        $expiresAt = is_string($stored) ? strtotime($stored . ' UTC') : false;
         $issuedAt = $identity['issued_at'] ?? null;
         $now = time();
-        $window = max(1, $this->config->getInt('RECENT_AUTH_WINDOW_SECONDS', 900));
-        if (!is_int($authenticatedAt) || !is_int($issuedAt) || $authenticatedAt > $issuedAt
-            || $authenticatedAt > $now || $authenticatedAt <= $now - $window) {
+        $skew = max(0, $this->config->getInt('GOOGLE_ID_TOKEN_CLOCK_SKEW_SECONDS', 300));
+        // The nonce already proves the token postdates the challenge; iat is a consistency check.
+        if ($expiresAt === false || !is_int($issuedAt)
+            || $issuedAt < $expiresAt - self::TTL_SECONDS - $skew || $issuedAt > $now + $skew) {
             if ($sessionId !== null) {
-                throw new HttpException(403, 'GOOGLE_REAUTH_REQUIRED', 'Sign in to your Google Account again, then retry here, or use a Budget password or passkey');
+                throw new HttpException(403, 'GOOGLE_REAUTH_REQUIRED', 'Start a new Google confirmation');
             }
             return null;
         }
-        return $authenticatedAt;
+        return $now;
     }
 }

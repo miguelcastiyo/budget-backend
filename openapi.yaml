@@ -608,8 +608,9 @@ paths:
         Issues separate recent-authentication proof for the existing session.
         The browser receives an HttpOnly sid_recent cookie. Native clients receive
         recent_auth_token and send it in X-Recent-Auth-Token on sensitive requests.
-        Google confirmation requires a session-bound challenge and recent signed
-        auth_time evidence. An active session with missing or expired proof
+        Google confirmation requires an unexpired, single-use challenge bound to
+        this session, a token carrying its nonce, and a token iat no earlier than
+        the challenge. Google's auth_time claim is not used. An active session with missing or expired proof
         receives RECENT_AUTH_REQUIRED on sensitive requests.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       requestBody:
@@ -1608,7 +1609,7 @@ components:
         challenge_id:
           type: string
           pattern: '^gsc_[a-f0-9]{20}$'
-          description: Optional Google session challenge. A matching nonce and recent signed auth_time qualify for recent-authentication proof.
+          description: Optional Google session challenge. An unexpired, unused challenge with a matching nonce and a token iat no earlier than the challenge qualifies for recent-authentication proof.
         invite_token:
           type: string
         google_id_token:
@@ -1638,7 +1639,7 @@ components:
         challenge_id:
           type: string
           pattern: '^gsc_[a-f0-9]{20}$'
-          description: Optional Google session challenge. A matching nonce and recent signed auth_time qualify for recent-authentication proof.
+          description: Optional Google session challenge. An unexpired, unused challenge with a matching nonce and a token iat no earlier than the challenge qualifies for recent-authentication proof.
         google_id_token:
           type: string
         client_type:
