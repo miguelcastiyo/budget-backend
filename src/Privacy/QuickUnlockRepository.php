@@ -8,6 +8,14 @@ use PDO;
 
 final class QuickUnlockRepository
 {
+    public function hasDevice(int $userId, string $deviceId): bool
+    {
+        // Revoked credentials also identify devices for removal retries.
+        $statement = $this->pdo->prepare('SELECT 1 FROM vault_quick_unlock_credentials WHERE user_id = :user_id AND device_id = :device_id LIMIT 1');
+        $statement->execute([':user_id' => $userId, ':device_id' => $deviceId]);
+        return $statement->fetchColumn() !== false;
+    }
+
     public function __construct(private readonly PDO $pdo) {}
     public function createChallenge(int $userId,string $sessionId,string $purpose,?string $quickId,string $challenge,string $options,string $expiresAt): int { $s=$this->pdo->prepare('INSERT INTO webauthn_challenges (user_id,session_id,purpose,quick_unlock_id,challenge,options_json,expires_at) VALUES (:u,:s,:p,:q,:c,:o,:e)'); $s->bindValue(':u',$userId,PDO::PARAM_INT);$s->bindValue(':s',$sessionId);$s->bindValue(':p',$purpose);$s->bindValue(':q',$quickId);$s->bindValue(':c',$challenge,PDO::PARAM_LOB);$s->bindValue(':o',$options);$s->bindValue(':e',$expiresAt);$s->execute();return(int)$this->pdo->lastInsertId(); }
     public function consumeChallenge(int $id,int $userId,string $sessionId,string $purpose):?array { $s=$this->pdo->prepare('UPDATE webauthn_challenges SET consumed_at=UTC_TIMESTAMP() WHERE id=:id AND user_id=:u AND session_id=:s AND purpose=:p AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP()');$s->execute([':id'=>$id,':u'=>$userId,':s'=>$sessionId,':p'=>$purpose]);if($s->rowCount()!==1)return null;$s=$this->pdo->prepare('SELECT * FROM webauthn_challenges WHERE id=:id');$s->execute([':id'=>$id]);$r=$s->fetch();return is_array($r)?$r:null; }

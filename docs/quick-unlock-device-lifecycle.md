@@ -16,14 +16,20 @@ The lifecycle semantics are deliberately distinct:
   device or disable its Quick Unlock authorization.
 - Disable Quick Unlock revokes the device's wrapper authorization while leaving
   the device and sessions active.
-- Remove Device is a transactional operation that revokes every session and
-  every active Quick Unlock credential for that device. Repeating the removal
-  is idempotent.
+- Remove Device revokes all sessions and active or pending Quick Unlock
+  credentials for the device in one transaction. Repeating the removal is
+  idempotent while a session or credential row still identifies the device.
+
+Session retention leaves Quick Unlock enrollment in place. When the last
+session is pruned, Settings shows the enrollment under Other devices with a
+generic device name and a signed-out status. Users can remove it from there.
+Unfinished enrollments appear as Quick Unlock setup incomplete and can also be
+removed. These entries do not count toward the signed-in device total.
 
 Device removal requires a session-only request, recent authentication, and the
-existing cookie-session CSRF protection. Only supported sessions can remove devices. The
-device response exposes only coarse display metadata and `enabled` /
-`not_enabled` Quick Unlock status; it never exposes credential IDs, public key
+existing cookie-session CSRF protection. The device response exposes only
+coarse display metadata and `enabled`, `pending`, or `not_enabled` Quick Unlock
+status. It never exposes credential IDs, public key
 material, PRF input, wrapper bytes, or Vault material.
 
 Removing a device revokes Budget authorization, not an external Apple,

@@ -22,6 +22,7 @@ if (($argv[1] ?? '') === 'confirm-reset') {
 }
 
 $pdo = new PDO($dsn, (string) getenv('DB_USER'), (string) getenv('DB_PASS'), [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$pdo->exec("SET time_zone = '+00:00'");
 $root = dirname(__DIR__);
 $tmp = sys_get_temp_dir() . '/budget-http-e2e-' . bin2hex(random_bytes(8));
 mkdir($tmp, 0700);
@@ -443,6 +444,67 @@ try {
     check(($byDevice[$mixedDevice]['status'] ?? null) === 'active' && $byDevice[$mixedDevice]['expires_at'] === $activeUntil
         && $byDevice[$mixedDevice]['label'] === 'Safari', 'device did not expose the metadata of its live session');
     echo "HTTP device session status passed\n";
+
+    // Quick Unlock is device-scoped and survives retention of the last session.
+    $quickDevice = 'dev_quick_' . $suffix;
+    $pendingDevice = 'dev_pending_' . $suffix;
+    $otherQuickDevice = 'dev_other_quick_' . $suffix;
+    $oldSessionId = 'ses_quick_' . $suffix;
+    $retentionConfig = \App\Core\Config::load($root);
+    $retentionDays = max(1, $retentionConfig->getInt('RETENTION_EXPIRED_DAYS', 30));
+    $oldExpiry = gmdate('Y-m-d H:i:s', time() - ($retentionDays + 1) * 86400);
+    $inviteeId = $accepted[1]['user']['id'];
+    $insertDeviceSession->execute([$oldSessionId, $inviteeId, $quickDevice, bin2hex(random_bytes(32)), 'Safari', $oldExpiry, $oldExpiry, null]);
+    $insertQuick = $pdo->prepare(
+        'INSERT INTO vault_quick_unlock_credentials
+         (quick_unlock_id, user_id, device_id, credential_id, credential_record, prf_input, wrapped_vault_key, status, created_at, last_used_at)
+         VALUES (?, ?, ?, ?, JSON_OBJECT(), ?, ?, ?, ?, ?)'
+    );
+    foreach ([
+        [$inviteeId, $quickDevice, 'active', $laterActivity],
+        [$inviteeId, $quickDevice, 'pending', null],
+        [$inviteeId, $pendingDevice, 'pending', null],
+        [$ownerId, $otherQuickDevice, 'active', $laterActivity],
+    ] as [$userId, $deviceId, $status, $usedAt]) {
+        $insertQuick->execute(['quick_' . bin2hex(random_bytes(10)), $userId, $deviceId, random_bytes(32), random_bytes(32), random_bytes(48), $status, $earlierActivity, $usedAt]);
+    }
+    $pruner = new \App\Maintenance\RetentionPruner($pdo, $retentionConfig, $tmp . '/rate-limit');
+    $pruner->run();
+    $sessionExists = $pdo->prepare('SELECT 1 FROM user_sessions WHERE session_id = ?');
+    $sessionExists->execute([$oldSessionId]);
+    check($sessionExists->fetchColumn() === false, 'retention kept the old session fixture');
+
+    $devices = request('GET', '/me/devices', null, $inviteeCookie);
+    expectStatus($devices, 200, 'device list after pruning');
+    $byDevice = array_column($devices[1]['items'], null, 'device_id');
+    check(($byDevice[$quickDevice] ?? null) === [
+        'id' => $quickDevice, 'device_id' => $quickDevice, 'client_type' => null, 'label' => 'Device',
+        'created_at' => $earlierActivity, 'last_seen_at' => $laterActivity, 'expires_at' => null, 'revoked_at' => null,
+        'is_current' => false, 'status' => 'expired', 'quick_unlock' => ['status' => 'enabled'],
+    ], 'device with only Quick Unlock must expose coarse enrollment metadata');
+    check(($byDevice[$pendingDevice]['quick_unlock']['status'] ?? null) === 'pending', 'pending enrollment must stay visible');
+    check(!isset($byDevice[$otherQuickDevice]), 'another account Quick Unlock device was listed');
+
+    $quickPath = '/me/devices/' . $quickDevice;
+    $withoutProof = request('DELETE', $quickPath, null, $inviteeCookie, $newCsrf, false);
+    expectStatus($withoutProof, 403, 'Quick Unlock-only device removal without recent proof');
+    check(($withoutProof[1]['error']['code'] ?? null) === 'RECENT_AUTH_REQUIRED', 'Quick Unlock-only device removal must require recent proof');
+    expectStatus(request('DELETE', '/me/devices/' . $otherQuickDevice, null, $inviteeCookie, $newCsrf), 404, 'Quick Unlock-only device from another account');
+    $removed = request('DELETE', $quickPath, null, $inviteeCookie, $newCsrf);
+    expectStatus($removed, 200, 'remove Quick Unlock-only device');
+    check($removed[1] === ['status' => 'removed', 'device_id' => $quickDevice, 'current_device' => false], 'unexpected removal response');
+    expectStatus(request('DELETE', $quickPath, null, $inviteeCookie, $newCsrf), 200, 'retry Quick Unlock-only device removal');
+    expectStatus(request('DELETE', '/me/devices/' . $pendingDevice, null, $inviteeCookie, $newCsrf), 200, 'remove pending Quick Unlock-only device');
+    $credentialStatuses = $pdo->prepare('SELECT status FROM vault_quick_unlock_credentials WHERE device_id = ? ORDER BY id');
+    foreach ([$quickDevice => ['revoked', 'revoked'], $pendingDevice => ['revoked'], $otherQuickDevice => ['active']] as $deviceId => $statuses) {
+        $credentialStatuses->execute([$deviceId]);
+        check($credentialStatuses->fetchAll(PDO::FETCH_COLUMN) === $statuses, 'unexpected Quick Unlock credential state after removal');
+    }
+    $devices = request('GET', '/me/devices', null, $inviteeCookie);
+    expectStatus($devices, 200, 'device list after Quick Unlock-only removal');
+    $byDevice = array_column($devices[1]['items'], null, 'device_id');
+    check(!isset($byDevice[$quickDevice]) && !isset($byDevice[$pendingDevice]), 'removed Quick Unlock-only device remained visible');
+    echo "HTTP Quick Unlock device retention passed\n";
 
     // 5b. Passkeys: register on a recently authenticated session, sign in with one
     // assertion (no email or password), re-authenticate, remove.

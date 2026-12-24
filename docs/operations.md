@@ -155,9 +155,10 @@ Check runs with `journalctl -t budget-prune` (or `grep budget-prune /var/log/sys
 | `audit_logs` | created more than `AUDIT_LOG_RETENTION_DAYS` (365) ago; `0` keeps them forever, never fewer than 30 days |
 | rate-limit and proxy-monitor files in `RATE_LIMIT_STORAGE_PATH` | untouched for a day |
 
-Removed sessions also drop out of a user's device list. The script is safe
-to rerun and refuses to run alongside itself. Snapshot copies remain until the
-snapshot-retention boundary above.
+Pruned sessions drop out of device history. Active and pending Quick Unlock
+enrollments remain visible and removable in Settings after session pruning.
+The script is safe to rerun and refuses to run alongside itself. Snapshot
+copies remain until the snapshot-retention boundary above.
 
 ## Logging and audit safety
 

@@ -829,10 +829,17 @@ picked). Registration failures are `422 WEBAUTHN_CHALLENGE_INVALID` or
 client-generated `device_id`. A device is `active` when it has an unexpired,
 unrevoked session, and its metadata comes from its most recent active session.
 Otherwise its most recent session determines whether it is `expired` or
-`revoked`. Quick Unlock enrollment is reported separately.
-`DELETE /api/v1/me/devices/{device_id}` is
-session-only and recent-auth-protected and transactionally revokes every
-session and Quick Unlock credential for that device. Sign-out revokes only
+`revoked`. `quick_unlock.status` is `enabled`, `pending`, or `not_enabled`.
+A device with an active or pending Quick Unlock enrollment stays listed even
+after its last session is pruned. That row uses the label `Device`, the session
+status `expired`, and null `client_type`, `expires_at`, and `revoked_at` fields.
+Its `created_at` and `last_seen_at` come from enrollment and Quick Unlock use.
+
+`DELETE /api/v1/me/devices/{device_id}` is session-only and recent-auth-protected.
+It revokes all sessions and active or pending Quick Unlock credentials for the
+device in one transaction, including devices without session history. Removal
+can be retried while a session or credential row still identifies the device.
+An unknown device returns `404 DEVICE_NOT_FOUND`. Sign-out revokes only
 the current session; removing a device is the stronger operation. Revocation
 prevents future authenticated sync but does not claim remote cryptographic
 erasure of data already learned by that device.
