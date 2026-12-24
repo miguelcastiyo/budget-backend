@@ -14,7 +14,7 @@ foreach ($iterator as $file) {
     foreach ($lines as $number => $line) {
         if (preg_match('/error_log\s*\([^;]*(?:\$request|php:\/\/input)/i', $line) === 1
             || preg_match('/json_encode\s*\(\s*\$_(?:POST|REQUEST)/i', $line) === 1
-            || preg_match('/(?:logger|audit)->(?:error|warning|log|record)\s*\([^;]*\$(?:request|payload|body)/i', $line) === 1
+            || preg_match('/(?:logger|audit)->(?:error|warning|log|record(?:AfterCommit)?)\s*\([^;]*\$(?:request|payload|body)/i', $line) === 1
             || preg_match('/(?:var_dump|print_r)\s*\(/i', $line) === 1) {
             $findings[] = $path . ':' . ($number + 1);
         }

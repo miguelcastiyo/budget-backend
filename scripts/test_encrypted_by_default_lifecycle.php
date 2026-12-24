@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use App\Core\Config;
 use App\Http\HttpException;
+use App\Http\Request;
 use App\Privacy\FinancialPrivacyState;
 use App\Privacy\FinancialPrivacyStateService;
 use App\Privacy\RecentAuthGuard;
@@ -38,7 +39,23 @@ try {
         'passphrase_wrap' => ['kdf' => 'PBKDF2', 'kdf_hash' => 'SHA-256', 'iterations' => VaultCryptoProfile::KDF_ITERATIONS, 'salt' => b64url(str_repeat('s', 32)), 'wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('p', 40))],
         'recovery_wrap' => ['wrap_algorithm' => 'AES-KW', 'wrapped_vault_key' => b64url(str_repeat('r', 40))],
     ];
-    $service->initialize($auth, $payload);
+    $request = new Request('POST', '/api/v1/me/vault', '', [], [], [], [], []);
+    // Shadow the real audit table on this connection so only audit inserts fail.
+    $pdo->exec('CREATE TEMPORARY TABLE audit_logs (unavailable INT)');
+    try {
+        $vault = $service->initialize($auth, $payload, $request);
+        $replacement = $payload;
+        $replacement['recovery_wrap']['wrapped_vault_key'] = b64url(str_repeat('x', 40));
+        try {
+            $service->replaceRecovery($auth, $replacement, $request);
+            throw new RuntimeException('Recovery rotation succeeded without its transactional audit event');
+        } catch (PDOException $error) {
+            if ((int) ($error->errorInfo[1] ?? 0) !== 1054) throw $error;
+        }
+        if ($service->metadata($userId) !== $vault) throw new RuntimeException('Audit failure changed the committed Vault metadata');
+    } finally {
+        $pdo->exec('DROP TEMPORARY TABLE audit_logs');
+    }
     if ($states->get($userId) !== FinancialPrivacyState::ENCRYPTED) throw new RuntimeException('Vault setup did not transition to encrypted');
     $sync = $pdo->prepare('SELECT next_sync_sequence FROM encrypted_record_sync_state WHERE user_id = :id'); $sync->execute([':id' => $userId]);
     if ((int) $sync->fetchColumn() !== 0) throw new RuntimeException('encrypted sync state was not initialized');

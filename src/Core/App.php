@@ -155,7 +155,7 @@ final class App
         $structuredLogger = new StructuredLogger($config);
         $errorReporter = new ErrorReporter($config, $structuredLogger);
         $requestOrigin = new RequestOrigin($config);
-        $auditLogger = new AuditLogger($pdo, $requestOrigin);
+        $auditLogger = new AuditLogger($pdo, $requestOrigin, $structuredLogger);
         $googleTokenVerifier = new GoogleTokenVerifier($config, $structuredLogger);
         $authIdentities = new AuthIdentityRepository($pdo);
         $passwordCredentials = new PasswordCredentialRepository($pdo);

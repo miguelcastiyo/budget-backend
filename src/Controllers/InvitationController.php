@@ -135,7 +135,7 @@ SQL;
             throw $e;
         }
 
-        $this->audit->record(
+        $this->audit->recordAfterCommit(
             $request,
             $ctx->userId(),
             $ctx->authType,
@@ -234,7 +234,7 @@ SQL;
             throw new HttpException(404, 'NOT_FOUND', 'Invitation not found');
         }
 
-        $this->audit->record(
+        $this->audit->recordAfterCommit(
             $request,
             $ctx->userId(),
             $ctx->authType,

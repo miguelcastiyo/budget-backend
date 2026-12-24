@@ -7,16 +7,37 @@ namespace App\Security;
 use App\Http\RequestOrigin;
 use App\Http\Request;
 use App\Monitoring\OperationalMetadata;
+use App\Monitoring\StructuredLogger;
 use App\Support\Str;
 use PDO;
+use Throwable;
 
 final class AuditLogger
 {
     public function __construct(
         private readonly PDO $pdo,
-        private readonly ?RequestOrigin $requestOrigin = null
+        private readonly ?RequestOrigin $requestOrigin = null,
+        private readonly ?StructuredLogger $logger = null
     )
     {
+    }
+
+    /** @param array<string,mixed> $metadata */
+    public function recordAfterCommit(Request $httpRequest, ?int $actorUserId, string $actorAuthType, string $action, string $targetType, ?string $targetId = null, array $metadata = []): void
+    {
+        $inTransaction = false;
+        try {
+            $inTransaction = $this->pdo->inTransaction();
+            $this->record($httpRequest, $actorUserId, $actorAuthType, $action, $targetType, $targetId, $metadata);
+        } catch (Throwable $error) {
+            if ($inTransaction) {
+                throw $error;
+            }
+            $this->logger?->warning('audit_write_failed', 'Could not record audit event for a committed operation', [
+                'action' => $action,
+                'exception_class' => $error::class,
+            ]);
+        }
     }
 
     /** @param array<string,mixed> $metadata */

@@ -81,7 +81,7 @@ final class VaultService
             return $this->response($vault) + ['idempotent' => true];
         }
         if ($request !== null) {
-            $this->audit->record(
+            $this->audit->recordAfterCommit(
                 $request,
                 $userId,
                 $auth->authType,

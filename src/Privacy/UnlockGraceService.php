@@ -10,7 +10,6 @@ use App\Http\HttpException;
 use App\Http\Request;
 use App\Security\AuditLogger;
 use App\Support\Str;
-use Throwable;
 
 /**
  * Vault unlock grace: lets a client reopen its Vault after a page reload
@@ -76,17 +75,9 @@ final class UnlockGraceService
     {
         if ($auth->authType !== 'session' || $auth->sessionId === null) throw new HttpException(403, 'SESSION_REQUIRED', 'Interactive session required');
         if ($this->repository->deleteForSession($auth->userId(), $auth->sessionId) > 0) {
-            try {
-                $this->audit->record(
-                    $request,
-                    $auth->userId(),
-                    $auth->authType,
-                    'vault.unlock_grace.revoked',
-                    'vault_unlock_grace',
-                    null,
-                    ['result' => 'revoked']
-                );
-            } catch (Throwable) { /* the revocation is already committed */ }
+            $this->audit->recordAfterCommit(
+                $request, $auth->userId(), $auth->authType, 'vault.unlock_grace.revoked', 'vault_unlock_grace', metadata: ['result' => 'revoked']
+            );
         }
     }
 
@@ -131,16 +122,14 @@ final class UnlockGraceService
     /** @param array{grace_id:string,expires_at:string} $grace */
     private function recordAudit(Request $request, AuthContext $auth, string $action, array $grace): void
     {
-        try {
-            $this->audit->record(
-                $request,
-                $auth->userId(),
-                $auth->authType,
-                $action,
-                'vault_unlock_grace',
-                $grace['grace_id'],
-                ['resource_id' => $grace['grace_id'], 'expires_at' => $grace['expires_at'], 'result' => 'accepted']
-            );
-        } catch (Throwable) { /* an audit failure must not block unlocking */ }
+        $this->audit->recordAfterCommit(
+            $request,
+            $auth->userId(),
+            $auth->authType,
+            $action,
+            'vault_unlock_grace',
+            $grace['grace_id'],
+            ['resource_id' => $grace['grace_id'], 'expires_at' => $grace['expires_at'], 'result' => 'accepted']
+        );
     }
 }

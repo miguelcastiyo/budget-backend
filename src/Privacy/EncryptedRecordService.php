@@ -348,7 +348,7 @@ final class EncryptedRecordService
             'sync_sequence' => (int) $row['sync_sequence'],
             'result' => 'accepted',
         ];
-        $this->audit->record(
+        $this->audit->recordAfterCommit(
             $request,
             $auth->userId(),
             $auth->authType,

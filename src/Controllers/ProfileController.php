@@ -65,7 +65,7 @@ final class ProfileController
                 ':id' => $ctx->userId(),
             ]);
 
-            $this->audit->record(
+            $this->audit->recordAfterCommit(
                 $request,
                 $ctx->userId(),
                 $ctx->authType,
@@ -132,7 +132,7 @@ final class ProfileController
         [$current, $next] = $this->patchPreferences($ctx, $payload);
 
         if ($next !== $current) {
-            $this->audit->record(
+            $this->audit->recordAfterCommit(
                 $request,
                 $ctx->userId(),
                 $ctx->authType,

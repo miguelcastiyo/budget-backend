@@ -203,6 +203,11 @@ Audit rows may identify an event, actor type, target type, target identifier,
 and safe counters/status values. They must not become a second financial data
 store.
 
+Audit writes inside a transaction roll back with the operation if the insert
+fails. If a write fails after the operation has committed, the API preserves the
+committed result and emits an `audit_write_failed` warning with the action and
+exception type. Use that event to investigate missing audit rows.
+
 ## Incident boundaries
 
 Encrypted records are the only financial authority; never restore plaintext

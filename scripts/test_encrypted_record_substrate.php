@@ -79,10 +79,15 @@ try {
     $state = $pdo->prepare('SELECT financial_privacy_state FROM users WHERE id = :id'); $state->execute([':id' => $userId]); $stateRow = $state->fetch();
     if ($stateRow['financial_privacy_state'] !== 'encrypted') throw new RuntimeException('encrypted substrate changed encrypted authority state');
 
-    $variant = $service->create($auth, [
-        'envelope' => array_replace($envelope, ['record_id' => $caseVariant, 'ciphertext' => b64(random_bytes(48))]),
-        'idempotency_key' => 'mut_' . str_repeat('s', 18),
-    ]);
+    $pdo->exec('CREATE TEMPORARY TABLE audit_logs (unavailable INT)');
+    try {
+        $variant = $service->create($auth, [
+            'envelope' => array_replace($envelope, ['record_id' => $caseVariant, 'ciphertext' => b64(random_bytes(48))]),
+            'idempotency_key' => 'mut_' . str_repeat('s', 18),
+        ], $request);
+    } finally {
+        $pdo->exec('DROP TEMPORARY TABLE audit_logs');
+    }
     $originalTombstone = $service->get($auth, $recordId);
     $liveVariant = $service->get($auth, $caseVariant);
     if ($originalTombstone['record_id'] !== $recordId || $originalTombstone['deleted'] !== true

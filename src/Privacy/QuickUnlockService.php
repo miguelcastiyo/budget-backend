@@ -196,11 +196,7 @@ final class QuickUnlockService
 
     private function auditRevocation(Request $httpRequest, AuthContext $auth, string $targetType, string $targetId): void
     {
-        try {
-            $this->audit->record($httpRequest, $auth->userId(), $auth->authType, 'quick_unlock.revoked', $targetType, $targetId, ['profile_version' => self::PROFILE]);
-        } catch (Throwable) {
-            // The revocation is already committed.
-        }
+        $this->audit->recordAfterCommit($httpRequest, $auth->userId(), $auth->authType, 'quick_unlock.revoked', $targetType, $targetId, ['profile_version' => self::PROFILE]);
     }
 
     /**

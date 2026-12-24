@@ -37,11 +37,7 @@ final class DeviceLifecycleService
         });
 
         $current = $auth->deviceId !== null && hash_equals($auth->deviceId, $deviceId);
-        try {
-            $this->audit->record($httpRequest, $userId, $auth->authType, 'device.removed', 'device', $deviceId, ['current_device' => $current]);
-        } catch (\Throwable) {
-            // Audit failure must not undo committed authorization revocation.
-        }
+        $this->audit->recordAfterCommit($httpRequest, $userId, $auth->authType, 'device.removed', 'device', $deviceId, ['current_device' => $current]);
         return ['status' => 'removed', 'device_id' => $deviceId, 'current_device' => $current];
     }
 }
