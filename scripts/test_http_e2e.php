@@ -340,7 +340,20 @@ try {
     $recordId = 'rec_A' . bin2hex(random_bytes(12));
     $ciphertext = b64url(random_bytes(48));
     $envelope = ['vault_id' => $vaultId, 'record_id' => $recordId, 'envelope_version' => 1, 'record_revision' => 1, 'iv' => b64url(str_repeat('i', 12)), 'ciphertext' => $ciphertext, 'sync_sequence' => '0', 'deleted' => false];
-    $created = request('POST', '/me/encrypted-records', ['envelope' => $envelope, 'idempotency_key' => 'mut_' . bin2hex(random_bytes(12))], $cookie, $csrf);
+    $createKey = 'mut_' . bin2hex(random_bytes(12));
+    foreach ([
+        ['envelope_version', true, 'ENCRYPTED_RECORD_VERSION_UNSUPPORTED'],
+        ['envelope_version', '1extra', 'ENCRYPTED_RECORD_VERSION_UNSUPPORTED'],
+        ['record_revision', 1.5, 'ENCRYPTED_RECORD_PAYLOAD_INVALID'],
+    ] as [$field, $value, $errorCode]) {
+        $invalidRecord = request('POST', '/me/encrypted-records', [
+            'envelope' => array_replace($envelope, [$field => $value]),
+            'idempotency_key' => $createKey,
+        ], $cookie, $csrf);
+        expectStatus($invalidRecord, 422, 'invalid encrypted envelope ' . $field);
+        check(($invalidRecord[1]['error']['code'] ?? '') === $errorCode, 'unexpected encrypted envelope validation error');
+    }
+    $created = request('POST', '/me/encrypted-records', ['envelope' => $envelope, 'idempotency_key' => $createKey], $cookie, $csrf);
     expectStatus($created, 201, 'record creation');
     $record = request('GET', '/me/encrypted-records/' . $recordId, null, $cookie);
     expectStatus($record, 200, 'record retrieval');

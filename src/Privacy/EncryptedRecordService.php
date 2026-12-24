@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Privacy;
 
 use App\Auth\AuthContext;
+use App\Auth\SessionTransaction;
 use App\Http\HttpException;
 use App\Http\Request;
 use App\Security\AuditLogger;
@@ -34,7 +35,7 @@ final class EncryptedRecordService
     /** @return array<string,mixed> */
     public function get(AuthContext $auth, string $recordId): array
     {
-        $userId = $this->guard($auth);
+        [$userId] = $this->requireVault($auth);
         $this->validateRecordId($recordId);
         $row = $this->records->find($userId, $recordId);
         if ($row === null) throw new HttpException(404, 'ENCRYPTED_RECORD_NOT_FOUND', 'Encrypted record not found');
@@ -55,19 +56,12 @@ final class EncryptedRecordService
 
     private function writeSingle(AuthContext $auth, string $operation, array $payload, ?string $recordId, ?Request $request): array
     {
-        $userId = $this->guard($auth);
-        $mutation = $this->prepareMutation($userId, $operation, $payload, $recordId);
-        $this->pdo->beginTransaction();
-        try {
+        [$userId, $vaultId] = $this->requireVault($auth);
+        $mutation = $this->prepareMutation($vaultId, $operation, $payload, $recordId);
+        [$row, $replayed] = (new SessionTransaction($this->pdo))->run(function () use ($userId, $operation, $mutation): array {
             $this->records->ensureSyncState($userId);
-            [$row, $replayed] = $this->applyMutation($userId, $operation, $mutation);
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+            return $this->applyMutation($userId, $operation, $mutation);
+        });
 
         if ($replayed) {
             return $this->output($row) + ['idempotent' => true];
@@ -90,7 +84,7 @@ final class EncryptedRecordService
      */
     public function sync(AuthContext $auth, mixed $after, mixed $limit): array
     {
-        $userId = $this->guard($auth);
+        [$userId] = $this->requireVault($auth);
         $cursor = $this->cursor($after);
         $pageSize = $this->limit($limit);
         $this->records->ensureSyncState($userId);
@@ -111,9 +105,9 @@ final class EncryptedRecordService
     }
 
     /** Structural all-or-nothing mutation for domain commands. Financial meaning remains client-side. */
-    public function batch(AuthContext $auth, array $payload, ?Request $request = null): array
+    public function batch(AuthContext $auth, array $payload): array
     {
-        $userId = $this->guard($auth);
+        [$userId, $vaultId] = $this->requireVault($auth);
         $batchKey = $this->mutationId($payload['idempotency_key'] ?? null);
         $operations = ['creates' => 'create', 'updates' => 'update', 'tombstones' => 'delete'];
         foreach (array_keys($operations) as $key) {
@@ -128,8 +122,7 @@ final class EncryptedRecordService
             throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
         }
 
-        $this->pdo->beginTransaction();
-        try {
+        return (new SessionTransaction($this->pdo))->run(function () use ($userId, $vaultId, $batchKey, $requestDigest, $operations, $payload): array {
             // Claim the key before locking records. The placeholder and final result commit together.
             $claim = $this->pdo->prepare(
                 "INSERT INTO encrypted_record_batches (user_id, idempotency_key, request_digest, result_json)
@@ -155,7 +148,6 @@ final class EncryptedRecordService
             if ($batch['result_json'] !== 'null') {
                 $result = json_decode((string) $batch['result_json'], true, 512, JSON_THROW_ON_ERROR);
                 $result['idempotent'] = true;
-                $this->pdo->commit();
                 return $result;
             }
 
@@ -166,7 +158,7 @@ final class EncryptedRecordService
                     if (!is_array($item)) {
                         throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted batch payload is structurally invalid');
                     }
-                    $mutation = $this->prepareMutation($userId, $operation, $item);
+                    $mutation = $this->prepareMutation($vaultId, $operation, $item);
                     [$row] = $this->applyMutation($userId, $operation, $mutation);
                     $results[] = $this->output($row);
                 }
@@ -174,26 +166,20 @@ final class EncryptedRecordService
             $result = ['records' => $results, 'idempotent' => false];
             $save = $this->pdo->prepare('UPDATE encrypted_record_batches SET result_json = :result WHERE id = :id');
             $save->execute([':id' => $batch['id'], ':result' => json_encode($result, JSON_THROW_ON_ERROR)]);
-            $this->pdo->commit();
             return $result;
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+        });
     }
 
     /**
      * @return array{record_id:string,expected_revision:int|null,envelope:array|null,mutation_id:string,digest:string}
      */
-    private function prepareMutation(int $userId, string $operation, array $payload, ?string $recordId = null): array
+    private function prepareMutation(string $vaultId, string $operation, array $payload, ?string $recordId = null): array
     {
         $raw = $payload['envelope'] ?? null;
         $expected = null;
         $envelope = null;
         if ($operation === 'create') {
-            $envelope = $this->validateEnvelope($raw, $userId, 1);
+            $envelope = $this->validateEnvelope($raw, $vaultId, 1);
             $recordId = $envelope['record_id'];
         } else {
             $recordId ??= $operation === 'delete'
@@ -202,7 +188,7 @@ final class EncryptedRecordService
             $this->validateRecordId(is_string($recordId) ? $recordId : '');
             $expected = $this->expectedRevision($payload['expected_revision'] ?? null);
             if ($operation === 'update') {
-                $envelope = $this->validateEnvelope($raw, $userId, $expected + 1, $recordId);
+                $envelope = $this->validateEnvelope($raw, $vaultId, $expected + 1, $recordId);
             }
         }
         $mutationId = $this->mutationId($payload['idempotency_key'] ?? null);
@@ -288,29 +274,28 @@ final class EncryptedRecordService
         return $value;
     }
 
-    private function guard(AuthContext $auth): int
+    /** @return array{0:int,1:string} Account and its authorized Vault ID. */
+    private function requireVault(AuthContext $auth): array
     {
         $userId = $auth->userId();
-        $state = $this->states->get($userId);
-        if ($state === FinancialPrivacyState::VAULT_SETUP_REQUIRED) {
-            throw new HttpException(409, 'PRIVACY_STATE_CONFLICT', 'Encrypted financial authority is not enabled for this account');
-        }
-        if ($this->vaults->findByUser($userId) === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
-        return $userId;
+        $this->states->requireEncryptedAuthority($userId);
+        $vault = $this->vaults->findByUser($userId);
+        if ($vault === null) throw new HttpException(404, 'VAULT_NOT_INITIALIZED', 'Vault is not initialized');
+        return [$userId, (string) $vault['vault_id']];
     }
 
     /** @return array<string,mixed> */
-    private function validateEnvelope(mixed $value, int $userId, int $revision, ?string $recordId = null): array
+    private function validateEnvelope(mixed $value, string $vaultId, int $revision, ?string $recordId = null): array
     {
         if (!is_array($value)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
-        $vault = $this->vaults->findByUser($userId);
-        $vaultId = (string) ($value['vault_id'] ?? '');
         $givenRecordId = $value['record_id'] ?? null;
-        if ($vault === null || $vaultId !== (string) $vault['vault_id'] || !is_string($givenRecordId)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
+        if (($value['vault_id'] ?? null) !== $vaultId || !is_string($givenRecordId)) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
         $this->validateRecordId($givenRecordId);
         if ($recordId !== null && $givenRecordId !== $recordId) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
-        if ((int) ($value['envelope_version'] ?? 0) !== 1 || (int) ($value['record_revision'] ?? 0) !== $revision) {
-            if ((int) ($value['envelope_version'] ?? 0) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_VERSION_UNSUPPORTED', 'Encrypted record envelope version is unsupported');
+        if ($this->integer($value['envelope_version'] ?? null) !== 1) {
+            throw new HttpException(422, 'ENCRYPTED_RECORD_VERSION_UNSUPPORTED', 'Encrypted record envelope version is unsupported');
+        }
+        if ($this->integer($value['record_revision'] ?? null) !== $revision) {
             throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
         }
         $iv = $this->decode($value['iv'] ?? null, 12, 12);
@@ -321,11 +306,18 @@ final class EncryptedRecordService
     private function validateRecordId(string $recordId): void { if (preg_match('/^(?:rec_[A-Za-z0-9_-]{8,90}|mig:[A-Za-z0-9_:-]{1,90})$/', $recordId) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); }
     private function expectedRevision(mixed $value): int
     {
-        $revision = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => PHP_INT_MAX - 1]]);
-        if ($revision === false) {
+        $revision = $this->integer($value);
+        if ($revision === null || $revision < 1 || $revision === PHP_INT_MAX) {
             throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid');
         }
         return $revision;
+    }
+
+    private function integer(mixed $value): ?int
+    {
+        // Keep decimal integer strings compatible without coercing booleans or fractions.
+        $integer = is_bool($value) ? false : filter_var($value, FILTER_VALIDATE_INT);
+        return $integer === false ? null : $integer;
     }
 
     private function mutationId(mixed $value): string { if (!is_string($value) || preg_match('/^[A-Za-z0-9_-]{12,128}$/', $value) !== 1) throw new HttpException(422, 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 'Encrypted record payload is structurally invalid'); return $value; }

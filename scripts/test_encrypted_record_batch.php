@@ -90,6 +90,12 @@ try {
     batchError(fn() => $service->batch($auth, $outOfRange), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
     batchError(fn() => $service->update($auth, $b, $outOfRange['updates'][1]), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
     batchError(fn() => $service->delete($auth, $b, $outOfRange['updates'][1]), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    $nonInteger = $invalid;
+    $nonInteger['updates'][1]['expected_revision'] = true;
+    batchError(fn() => $service->batch($auth, $nonInteger), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
+    $nonInteger['updates'][1]['expected_revision'] = 1;
+    $nonInteger['updates'][1]['envelope']['record_revision'] = 2.5;
+    batchError(fn() => $service->batch($auth, $nonInteger), 'ENCRYPTED_RECORD_PAYLOAD_INVALID', 422);
     batchError(fn() => $service->sync($auth, str_repeat('9', 19), 10), 'ENCRYPTED_SYNC_CURSOR_INVALID', 422);
 
     $rows = $pdo->prepare('SELECT record_id,record_revision,sync_sequence FROM encrypted_financial_records WHERE user_id=:user_id ORDER BY record_id'); $rows->execute([':user_id'=>$userId]);

@@ -20,5 +20,5 @@ final class EncryptedRecordController
     public function update(Request $request, array $params): Response { $ctx = $this->auth->requireAuth($request); return Response::json($this->records->update($ctx, (string) $params['record_id'], $request->json(), $request)); }
     public function delete(Request $request, array $params): Response { $ctx = $this->auth->requireAuth($request); return Response::json($this->records->delete($ctx, (string) $params['record_id'], $request->json(), $request)); }
     public function sync(Request $request): Response { $ctx = $this->auth->requireAuth($request); return Response::json($this->records->sync($ctx, $request->query['after'] ?? null, $request->query['limit'] ?? null)); }
-    public function batch(Request $request): Response { $ctx = $this->auth->requireAuth($request); return Response::json($this->records->batch($ctx, $request->json(), $request)); }
+    public function batch(Request $request): Response { $ctx = $this->auth->requireAuth($request); return Response::json($this->records->batch($ctx, $request->json())); }
 }

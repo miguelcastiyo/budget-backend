@@ -92,6 +92,9 @@ New accounts begin in `vault_setup_required`. After Recovery Code confirmation, 
 
 The session-authenticated endpoints include `POST /api/v1/me/encrypted-records`, `GET/PUT/DELETE /api/v1/me/encrypted-records/{record_id}`, and `GET /api/v1/me/encrypted-records/sync`. Use `POST /api/v1/me/encrypted-records/batch` for atomic structural create/update/tombstone persistence with expected revisions and batch idempotency. These endpoints persist opaque client-encrypted envelopes only; they do not interpret financial semantics.
 
+Record envelope versions and revisions must be whole numbers. Invalid metadata
+returns `422` and rolls back any other writes in the same batch.
+
 The visible envelope metadata is limited to the opaque `vault_id` and `record_id`, envelope version `1`, record revision, Base64URL AES-GCM IV/ciphertext, deletion state, and a per-user monotonic sync sequence. The backend never decrypts, searches, validates, logs, or interprets financial meaning. Ciphertext is stored as binary with a 262,144-byte maximum and may reveal approximate plaintext size.
 
 `record_id` is case-sensitive. Use its original spelling for lookups, mutations, and encrypted envelopes.
