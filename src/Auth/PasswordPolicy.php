@@ -24,7 +24,11 @@ final class PasswordPolicy
 
     public static function assertAcceptable(string $password, string $field = 'password'): void
     {
-        if (strlen($password) < self::MIN_LENGTH) {
+        if (str_contains($password, "\0") || !mb_check_encoding($password, 'UTF-8')) {
+            throw self::invalid($field, 'must be valid UTF-8 without null characters');
+        }
+
+        if (mb_strlen($password, 'UTF-8') < self::MIN_LENGTH) {
             throw self::invalid($field, 'must be at least ' . self::MIN_LENGTH . ' characters');
         }
 

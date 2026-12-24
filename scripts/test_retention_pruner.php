@@ -67,6 +67,23 @@ try {
     $pdo->prepare('INSERT INTO vault_unlock_grace_keys (grace_id, user_id, session_id, device_id, grace_key, created_at, last_active_at) VALUES (:grace_id, :user_id, :session_id, :device, :grace_key, :created, :last_active)')
         ->execute([':grace_id' => 'grc_' . $suffix, ':user_id' => $userId, ':session_id' => $oldExpired, ':device' => 'dev_' . $suffix, ':grace_key' => random_bytes(32), ':created' => $at(-40 * $day), ':last_active' => $at(-40 * $day)]);
 
+    $idleGraceSession = $session('grace_idle', $at($day), null);
+    $agedGraceSession = $session('grace_aged', $at($day), null);
+    $grace = $pdo->prepare(
+        'INSERT INTO vault_unlock_grace_keys (grace_id, user_id, session_id, device_id, grace_key, created_at, last_active_at)
+         VALUES (:id, :user_id, :session_id, :device, :key, :created, :last_active)'
+    );
+    foreach ([
+        'current' => [$live, -180, -60],
+        'idle' => [$idleGraceSession, -900, -600],
+        'aged' => [$agedGraceSession, -12 * 3600, -60],
+    ] as $label => [$sessionId, $created, $lastActive]) {
+        $grace->execute([
+            ':id' => "grace_{$label}_{$suffix}", ':user_id' => $userId, ':session_id' => $sessionId, ':device' => 'dev_' . $suffix,
+            ':key' => str_repeat('g', 32), ':created' => $at($created), ':last_active' => $at($lastActive),
+        ]);
+    }
+
     $challenge = $pdo->prepare('INSERT INTO webauthn_challenges (user_id, session_id, purpose, challenge, options_json, expires_at) VALUES (:user_id, :session_id, \'quick_unlock_assertion\', :challenge, \'{}\', :expires_at)');
     $challenge->execute([':user_id' => $userId, ':session_id' => $live, ':challenge' => random_bytes(32), ':expires_at' => $at(-2 * $day)]);
     $oldChallengeId = (string) $pdo->lastInsertId();
@@ -109,6 +126,10 @@ try {
     check($exists('user_sessions', 'session_id', $recentlyExpired), 'recently expired session was pruned');
     check($exists('user_sessions', 'session_id', $recentlyRevoked), 'recently revoked session was pruned');
     check(!$exists('vault_unlock_grace_keys', 'grace_id', 'grc_' . $suffix), 'grace key of a pruned session survived');
+    check($exists('vault_unlock_grace_keys', 'grace_id', "grace_current_{$suffix}"), 'live grace key was pruned');
+    check(!$exists('vault_unlock_grace_keys', 'grace_id', "grace_idle_{$suffix}"), 'idle grace key survived on a live session');
+    check(!$exists('vault_unlock_grace_keys', 'grace_id', "grace_aged_{$suffix}"), 'grace key at maximum age survived');
+    check($removed['vault_unlock_grace_keys'] === 2, 'expired grace key count is incorrect');
     check(!$exists('webauthn_challenges', 'id', $oldChallengeId) && $exists('webauthn_challenges', 'id', $liveChallengeId), 'webauthn challenge pruning incorrect');
     check(!$exists('passkey_challenges', 'challenge_id', 'pkc_old_' . $suffix) && $exists('passkey_challenges', 'challenge_id', 'pkc_live_' . $suffix), 'passkey challenge pruning incorrect');
     check(!$exists('email_change_requests', 'request_id', 'ecr_old_' . $suffix) && $exists('email_change_requests', 'request_id', 'ecr_live_' . $suffix), 'email change request pruning incorrect');
@@ -149,7 +170,7 @@ try {
 function configWith(array $env): Config
 {
     $previous = [];
-    foreach (['RETENTION_EXPIRED_DAYS', 'RETENTION_BATCH_REPLAY_DAYS', 'AUDIT_LOG_RETENTION_DAYS'] as $key) {
+    foreach (['RETENTION_EXPIRED_DAYS', 'RETENTION_BATCH_REPLAY_DAYS', 'AUDIT_LOG_RETENTION_DAYS', 'VAULT_UNLOCK_GRACE_IDLE_SECONDS', 'VAULT_UNLOCK_GRACE_MAX_HOURS'] as $key) {
         $previous[$key] = getenv($key);
         putenv($key);
         unset($_ENV[$key]);

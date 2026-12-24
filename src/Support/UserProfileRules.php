@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Support;
 
+use App\Http\HttpException;
+
 /**
  * Shared normalization rules for account profile fields returned by the auth
  * and profile endpoints: user preferences, avatar URLs and onboarding status.
@@ -14,6 +16,7 @@ final class UserProfileRules
     // Color themes.
     private const ACCENTS = ['sage', 'ocean', 'teal', 'plum', 'ink'];
     private const AVATAR_URL_MAX_LENGTH = 512;
+    public const DISPLAY_NAME_MAX_LENGTH = 120;
 
     /** @return array{appearance: array{theme: string, accent: string}, onboarding: array{dismissed: bool}} */
     public static function defaultPreferences(): array
@@ -60,7 +63,7 @@ final class UserProfileRules
         $defaults = self::defaultPreferences();
 
         $appearance = is_array($preferences['appearance'] ?? null) ? $preferences['appearance'] : [];
-        $theme = (string) ($appearance['theme'] ?? $defaults['appearance']['theme']);
+        $theme = $appearance['theme'] ?? $defaults['appearance']['theme'];
         if (!in_array($theme, self::THEMES, true)) {
             $theme = $defaults['appearance']['theme'];
         }
@@ -88,6 +91,20 @@ final class UserProfileRules
     public static function isValidAccent(mixed $accent): bool
     {
         return in_array($accent, self::ACCENTS, true);
+    }
+
+    public static function validateDisplayName(mixed $value, string $field = 'display_name', bool $optional = false): string
+    {
+        $name = is_string($value) ? trim($value) : '';
+        if ($optional && ($value === null || is_string($value)) && $name === '') {
+            return '';
+        }
+        if ($name === '' || mb_strlen($name, 'UTF-8') > self::DISPLAY_NAME_MAX_LENGTH) {
+            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
+                ['field' => $field, 'message' => 'is required and must be ' . self::DISPLAY_NAME_MAX_LENGTH . ' characters or fewer'],
+            ]);
+        }
+        return $name;
     }
 
     /** Returns a trimmed http(s) URL of at most 512 characters, or null. */

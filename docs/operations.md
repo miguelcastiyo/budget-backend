@@ -148,6 +148,7 @@ Check runs with `journalctl -t budget-prune` (or `grep budget-prune /var/log/sys
 | Data | Removed when |
 | --- | --- |
 | `user_sessions` (unlock grace keys cascade) | expired or revoked more than `RETENTION_EXPIRED_DAYS` (30) ago |
+| `vault_unlock_grace_keys` | reached the configured idle timeout or maximum age while grace is enabled, even if the session is still live |
 | `email_change_requests`, `password_reset_requests` | expired more than `RETENTION_EXPIRED_DAYS` ago |
 | `webauthn_challenges`, `passkey_challenges`, `google_session_challenges` | expired more than a day ago |
 | `encrypted_record_batches` (replay results, contain ciphertext) | created more than `RETENTION_BATCH_REPLAY_DAYS` (7) ago |

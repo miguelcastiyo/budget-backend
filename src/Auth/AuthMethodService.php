@@ -61,6 +61,7 @@ final class AuthMethodService
         $this->mutate($userId, function () use ($userId, $hash): void {
             if ($this->passwords->existsForUser($userId)) throw new HttpException(409, 'PASSWORD_METHOD_ALREADY_CONNECTED', 'A password sign-in method is already connected.');
             $this->passwords->create($userId, $hash);
+            $this->passwords->cancelPendingResets($userId);
         });
     }
 
@@ -69,6 +70,7 @@ final class AuthMethodService
         $this->mutate($userId, function () use ($userId, $hash): void {
             if (!$this->passwords->existsForUser($userId)) throw new HttpException(404, 'NOT_FOUND', 'Password sign-in method not found.');
             $this->passwords->updateHash($userId, $hash);
+            $this->passwords->cancelPendingResets($userId);
         });
     }
 
@@ -81,7 +83,12 @@ final class AuthMethodService
             $exists = $method === 'password' ? $this->passwords->existsForUser($userId) : $this->identities->findForUserAndProvider($userId, $method) !== false;
             if (!$exists) throw new HttpException(404, 'NOT_FOUND', 'Sign-in method not found.');
             if ($this->countForUser($userId) <= 1) throw new HttpException(409, 'LAST_AUTH_METHOD', 'Add another sign-in method before removing this one.');
-            if ($method === 'password') $this->passwords->deleteForUser($userId); else $this->identities->deleteForUserAndProvider($userId, $method);
+            if ($method === 'password') {
+                $this->passwords->deleteForUser($userId);
+                $this->passwords->cancelPendingResets($userId);
+            } else {
+                $this->identities->deleteForUserAndProvider($userId, $method);
+            }
             if ($this->countForUser($userId) < 1) throw new \RuntimeException('Auth method mutation would leave account without a method');
         });
     }

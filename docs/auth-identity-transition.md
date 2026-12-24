@@ -6,8 +6,9 @@ solely represented by `auth_identities`, `password_credentials`, and
 
 `GET /me/auth-methods` is the supported, read-only provider-neutral method
 inventory. Existing sign-in, invite acceptance, password reset, email-change,
-and password-to-Google conversion flows use the authoritative auth tables.
-Multi-method mutations and Apple support remain intentionally unavailable.
+and sign-in method changes use the authoritative auth tables. Password and
+Google can coexist. A change must leave one of those methods available, and
+passkeys do not count toward that minimum.
 
 ## Deployment boundary
 
@@ -25,14 +26,11 @@ php scripts/verify_auth_identity_retirement.php --user-id=YOUR_GOOGLE_USER_ID
 ```
 
 The verifier reports only counts and internal IDs/categories. It never emits
-password hashes, provider subjects, tokens, sessions secrets, Vault keys, or
-encrypted financial content. It blocks on active accounts with zero or multiple
-methods, orphaned auth/session rows, blank password hashes, and duplicate
-identity mappings.
-
-The known Google account must remain active with exactly one nonblank Google
-identity, no password credential under the current singular product behavior,
-and unchanged session ownership on the same `users.id`.
+password hashes, provider subjects, tokens, session secrets, Vault keys, or
+encrypted financial content. It flags active accounts with no sign-in method,
+orphaned auth or session rows, blank password hashes, and duplicate identity
+mappings. With `--user-id`, the account must be active and retain a Google
+identity or password credential. The report includes its method and session counts.
 
 ## Residual legacy references
 

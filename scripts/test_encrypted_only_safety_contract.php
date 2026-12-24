@@ -34,11 +34,33 @@ foreach ($requiredEncryptedRoutes as $route) {
     }
 }
 
-preg_match_all('/\$add\(\'(?:GET|POST|PUT|PATCH|DELETE)\', \'([^\']+)\'/', $app, $routeMatches);
-$routeCount = count($routeMatches[0] ?? []);
-if ($routeCount < count($requiredEncryptedRoutes)) {
-    throw new RuntimeException("route registration surface is unexpectedly incomplete: {$routeCount}");
+preg_match_all("/\\\$add\\('([A-Z]+)', '([^']+)'/", $app, $routeMatches, PREG_SET_ORDER);
+$routes = array_map(static fn (array $match): string => "{$match[1]} {$match[2]}", $routeMatches);
+// Health and readiness are dispatched before the router opens a database connection.
+preg_match_all("~'(/api/v1/(?:health|ready))' =>~", $app, $probeMatches);
+foreach ($probeMatches[1] as $path) {
+    $routes[] = 'GET ' . substr($path, strlen('/api/v1'));
 }
+
+$documented = [];
+$path = null;
+foreach (preg_split('/\R/', $openapi) ?: [] as $line) {
+    if (str_starts_with($line, 'components:')) {
+        break;
+    }
+    if (preg_match('/^  (\/[^ ]+):$/', $line, $match)) {
+        $path = $match[1];
+    } elseif ($path !== null && preg_match('/^    (get|post|put|patch|delete|head|options):/', $line, $match)) {
+        $documented[] = strtoupper($match[1]) . ' ' . $path;
+    }
+}
+$undocumented = array_diff($routes, $documented);
+$unrouted = array_diff($documented, $routes);
+if ($undocumented !== [] || $unrouted !== []) {
+    throw new RuntimeException('OpenAPI route mismatch. Undocumented: ' . implode(', ', $undocumented)
+        . '. Unregistered: ' . implode(', ', $unrouted));
+}
+$routeCount = count($routes);
 
 $retiredPrefixes = [
     '/me/budget-settings',
@@ -61,11 +83,13 @@ foreach (preg_split('/\R/', $app) ?: [] as $line) {
     if (!str_contains($line, '$add(')) {
         continue;
     }
-foreach ($retiredPrefixes as $prefix) {
+    foreach ($retiredPrefixes as $prefix) {
         if (str_contains($line, "'{$prefix}")) {
             throw new RuntimeException("retired plaintext financial route is still registered: {$prefix}");
         }
     }
+}
+foreach ($retiredPrefixes as $prefix) {
     if (str_contains($openapi, "  {$prefix}")) {
         throw new RuntimeException("retired plaintext route remains in openapi.yaml: {$prefix}");
     }

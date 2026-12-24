@@ -26,6 +26,10 @@ final class Mailer
             return;
         }
 
+        if ($transport !== 'log') {
+            throw new HttpException(500, 'INTERNAL_ERROR', 'MAIL_TRANSPORT must be log or resend');
+        }
+
         $this->logEmail($to, $subject, $textBody, $htmlBody);
     }
 
@@ -83,7 +87,7 @@ final class Mailer
             throw new HttpException(500, 'INTERNAL_ERROR', 'Email provider returned invalid response');
         }
 
-        if ($httpCode >= 400) {
+        if ($httpCode < 200 || $httpCode >= 300) {
             $message = (string) ($decoded['message'] ?? 'Email provider rejected request');
             throw new HttpException(500, 'INTERNAL_ERROR', 'Email send failed: ' . $message);
         }
@@ -96,8 +100,8 @@ final class Mailer
         $target = str_starts_with($path, '/') ? $path : $root . '/' . $path;
 
         $dir = dirname($target);
-        if (!is_dir($dir)) {
-            mkdir($dir, 0775, true);
+        if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+            throw new HttpException(500, 'INTERNAL_ERROR', 'Could not create mail log directory');
         }
 
         $entry = [
@@ -108,6 +112,9 @@ final class Mailer
             'html' => $htmlBody,
         ];
 
-        file_put_contents($target, json_encode($entry, JSON_UNESCAPED_SLASHES) . PHP_EOL, FILE_APPEND);
+        $encoded = json_encode($entry, JSON_UNESCAPED_SLASHES);
+        if ($encoded === false || @file_put_contents($target, $encoded . PHP_EOL, FILE_APPEND | LOCK_EX) !== strlen($encoded . PHP_EOL)) {
+            throw new HttpException(500, 'INTERNAL_ERROR', 'Could not write mail log');
+        }
     }
 }

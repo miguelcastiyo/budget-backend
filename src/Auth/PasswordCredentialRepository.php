@@ -45,6 +45,14 @@ final class PasswordCredentialRepository
         if ($stmt->rowCount() !== 1) throw new \RuntimeException('Password credential is missing');
     }
 
+    public function cancelPendingResets(int $userId): void
+    {
+        $stmt = $this->pdo->prepare(
+            "UPDATE password_reset_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'pending'"
+        );
+        $stmt->execute([':user_id' => $userId]);
+    }
+
     public function markUsed(int $userId): void
     {
         $stmt = $this->pdo->prepare('UPDATE password_credentials SET last_used_at = UTC_TIMESTAMP() WHERE user_id = :user_id');

@@ -5,7 +5,10 @@ declare(strict_types=1);
 // Transactional email contract: phone-first layout, time-zone-free expiry
 // wording, escaping of user-supplied text, and a plain-text link fallback.
 
+use App\Core\Config;
+use App\Http\HttpException;
 use App\Mail\ExpiryLabel;
+use App\Mail\Mailer;
 use App\Mail\InviteEmailTemplate;
 use App\Mail\PasswordResetEmailTemplate;
 
@@ -71,5 +74,31 @@ check(str_contains($resetHtml, '>Reset password</a>'), 'reset: button label miss
 check(str_contains(PasswordResetEmailTemplate::html($resetUrl, $at(1800), '   ', $now), 'Hi there,'), 'reset: blank name does not fall back to "there"');
 $resetText = PasswordResetEmailTemplate::text($resetUrl, $at(30 * 60), 'Ana', $now);
 check(str_contains($resetText, PHP_EOL . $resetUrl . PHP_EOL) && str_contains($resetText, 'This link expires in 30 minutes.'), 'reset text: link or expiry missing');
+
+// Mail delivery coverage with a local destination and no provider credentials.
+$mailDir = sys_get_temp_dir() . '/budget-mail-test-' . bin2hex(random_bytes(6));
+mkdir($mailDir, 0700);
+try {
+    putenv('MAIL_TRANSPORT=log');
+    putenv('MAIL_LOG_PATH=' . $mailDir . '/mail.jsonl');
+    $mailer = new Mailer(Config::load($mailDir));
+    $mailer->send('recipient@example.test', 'Test', 'Synthetic mail body');
+    $entry = json_decode(file_get_contents($mailDir . '/mail.jsonl'), true, 512, JSON_THROW_ON_ERROR);
+    check($entry['to'] === 'recipient@example.test' && $entry['text'] === 'Synthetic mail body', 'log transport did not append a valid entry');
+
+    foreach ([['log', $mailDir, 'Could not write mail log'], ['invalid', $mailDir . '/mail.jsonl', 'MAIL_TRANSPORT must be log or resend']] as [$transport, $target, $message]) {
+        putenv('MAIL_TRANSPORT=' . $transport);
+        putenv('MAIL_LOG_PATH=' . $target);
+        try {
+            (new Mailer(Config::load($mailDir)))->send('recipient@example.test', 'Test', 'Synthetic mail body');
+            throw new RuntimeException('invalid mail delivery reported success');
+        } catch (HttpException $e) {
+            check($e->status === 500 && $e->getMessage() === $message, 'unexpected mail delivery failure');
+        }
+    }
+} finally {
+    @unlink($mailDir . '/mail.jsonl');
+    rmdir($mailDir);
+}
 
 echo "Transactional email contract passed\n";

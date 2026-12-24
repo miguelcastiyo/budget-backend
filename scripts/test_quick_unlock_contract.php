@@ -48,7 +48,6 @@ if (strlen($handleA) !== 32) $fail('Quick Unlock user.id must be 32 bytes');
 if (!str_contains($quickUnlockService, 'self::userHandle($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId))')) $fail('Quick Unlock registration does not use the per-device user.id');
 if (!str_contains($quickUnlockService, 'getPublicKeyCredentialDescriptor()')) $fail('Quick Unlock assertion descriptors do not preserve stored transports');
 if (!str_contains($quickUnlockService, 'findActiveByCredential($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId)')) $fail('Quick Unlock assertion completion is not scoped to the authenticated device');
-if (!str_contains($quickUnlockService, "'status' => \$active > 0 ? 'enrolled' : 'not_enrolled'")) $fail('Quick Unlock status does not distinguish current-device enrollment');
 if (!str_contains($schema, 'UNIQUE KEY uq_quick_unlock_credential_id (credential_id)')) $fail('Quick Unlock credential identity is not unique');
 if (!str_contains($schema, 'KEY idx_quick_unlock_user_device_status (user_id, device_id, status)')) $fail('Quick Unlock device-scoped lookup index is missing');
 $sample = random_bytes(32);

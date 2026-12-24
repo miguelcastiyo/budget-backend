@@ -5,7 +5,10 @@ sessions created by that device. The identifier is not a fingerprint and does
 not contain hardware, location, or credential-manager data. Existing sessions
 are assigned a fresh opaque identity during the migration; existing Quick
 Unlock records are associated with that identity where their prior session
-association is known.
+association is known. The web proxy forwards `X-Budget-Device-ID` at sign-in.
+Sessions created without a valid device hint receive a new ID, so earlier
+entries may still appear separately. Quick Unlock stays associated with the
+device ID under which it was enrolled.
 
 The lifecycle semantics are deliberately distinct:
 

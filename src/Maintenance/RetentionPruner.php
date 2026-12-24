@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Maintenance;
 
 use App\Core\Config;
+use App\Privacy\UnlockGraceService;
 use PDO;
 use RuntimeException;
 
@@ -61,6 +62,7 @@ final class RetentionPruner
                     'expires_at < :expired_cutoff OR (revoked_at IS NOT NULL AND revoked_at < :revoked_cutoff)',
                     [':expired_cutoff' => $expiredCutoff, ':revoked_cutoff' => $expiredCutoff]
                 ),
+                'vault_unlock_grace_keys' => $this->pruneUnlockGrace($now),
                 'webauthn_challenges' => $this->deleteInBatches('webauthn_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
                 'google_session_challenges' => $this->deleteInBatches('google_session_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
                 'passkey_challenges' => $this->deleteInBatches('passkey_challenges', 'expires_at < :cutoff', [':cutoff' => $challengeCutoff]),
@@ -90,6 +92,20 @@ final class RetentionPruner
         $removed['rate_limit_files'] = $this->pruneRateLimitFiles($now);
 
         return $removed;
+    }
+
+    private function pruneUnlockGrace(int $now): int
+    {
+        $idleSeconds = $this->config->getInt('VAULT_UNLOCK_GRACE_IDLE_SECONDS', UnlockGraceService::DEFAULT_IDLE_SECONDS);
+        $maxHours = $this->config->getInt('VAULT_UNLOCK_GRACE_MAX_HOURS', UnlockGraceService::DEFAULT_MAX_HOURS);
+        if ($idleSeconds <= 0 || $maxHours <= 0) {
+            return 0;
+        }
+        return $this->deleteInBatches(
+            'vault_unlock_grace_keys',
+            'last_active_at <= :idle_cutoff OR created_at <= :age_cutoff',
+            [':idle_cutoff' => self::utc($now - $idleSeconds), ':age_cutoff' => self::utc($now - $maxHours * 3600)]
+        );
     }
 
     /** @param array<string, string> $params */

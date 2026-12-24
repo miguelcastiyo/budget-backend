@@ -47,13 +47,13 @@ if (!is_resource($process)) throw new RuntimeException('Could not start HTTP ser
 fclose($pipes[0]);
 
 function check(bool $condition, string $message): void { if (!$condition) throw new RuntimeException($message); }
-function request(string $method, string $path, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true): array {
-    return rawRequest($method, '/api/v1' . $path, $body, $cookie, $csrf, $includeRecent);
+function request(string $method, string $path, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true, array $extraHeaders = []): array {
+    return rawRequest($method, '/api/v1' . $path, $body, $cookie, $csrf, $includeRecent, $extraHeaders);
 }
-function rawRequest(string $method, string $fullPath, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true): array {
+function rawRequest(string $method, string $fullPath, ?array $body = null, string $cookie = '', string $csrf = '', bool $includeRecent = true, array $extraHeaders = []): array {
     global $address;
     static $recentCookies = [];
-    $headers = ['Content-Type: application/json', 'Origin: http://localhost:3000'];
+    $headers = ['Content-Type: application/json', 'Origin: http://localhost:3000', ...$extraHeaders];
     if ($cookie !== '') {
         $recent = $includeRecent ? ($recentCookies[$cookie] ?? '') : '';
         $headers[] = 'Cookie: ' . $cookie . ($recent === '' ? '' : '; ' . $recent);
@@ -160,12 +160,20 @@ try {
     // 1. Actual password login, cookie authentication, CSRF and logout.
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $users[0][1], 'password' => 'wrong']), 401, 'wrong password');
     expectStatus(request('GET', '/me/vault'), 401, 'anonymous access');
-    $login = request('POST', '/auth/sessions/password', ['email' => $users[0][1], 'password' => $password]);
+    $browserDeviceId = 'dev_' . bin2hex(random_bytes(16));
+    $loginBody = ['email' => $users[0][1], 'password' => $password];
+    $deviceHeaders = ['X-Budget-Device-ID: ' . $browserDeviceId];
+    $login = request('POST', '/auth/sessions/password', $loginBody, extraHeaders: $deviceHeaders);
     expectStatus($login, 200, 'login');
     $cookie = $login[2]; $csrf = $login[1]['session']['csrf_token'] ?? '';
     check($cookie !== '' && $csrf !== '', 'login did not return session cookie and CSRF token');
     expectStatus(request('POST', '/me/vault', [], $cookie), 403, 'missing CSRF');
     expectStatus(request('POST', '/me/vault', [], $cookie, 'invalid'), 403, 'invalid CSRF');
+    $secondLogin = request('POST', '/auth/sessions/password', $loginBody, extraHeaders: $deviceHeaders);
+    expectStatus($secondLogin, 200, 'repeat sign-in on the same device');
+    $sameDeviceList = request('GET', '/me/devices', null, $secondLogin[2]);
+    expectStatus($sameDeviceList, 200, 'device list after repeat sign-in');
+    check(array_column($sameDeviceList[1]['items'] ?? [], 'device_id') === [$browserDeviceId], 'repeat sign-in created a separate device entry');
     echo "HTTP authentication and CSRF passed\n";
 
     check(($login[1]['user']['user_preferences']['appearance']['accent'] ?? null) === 'sage', 'login did not return the default accent');
@@ -185,6 +193,10 @@ try {
         'message' => 'must be one of sage, ocean, teal, plum, ink',
     ], 'invalid accent did not return the expected field error');
 
+    $unknown = request('PATCH', '/me/preferences', ['appearance' => ['unknown' => true]], $cookie, $csrf);
+    expectStatus($unknown, 422, 'reject unknown nested preference');
+    check(($unknown[1]['error']['details'][0]['field'] ?? '') === 'appearance.unknown', 'nested preference error did not identify the field');
+    expectStatus(request('PATCH', '/me/onboarding-state', ['onboarding_dismissed' => true], $cookie, $csrf), 200, 'dismiss onboarding');
     $theme = request('PATCH', '/me/preferences', ['appearance' => ['theme' => 'light']], $cookie, $csrf);
     expectStatus($theme, 200, 'update theme');
     check(($theme[1]['appearance']['accent'] ?? null) === 'ocean', 'theme-only patch changed the stored accent');
@@ -192,6 +204,10 @@ try {
     $profile = request('GET', '/me', null, $cookie);
     expectStatus($profile, 200, 'read profile preferences');
     check(($profile[1]['user_preferences']['appearance']['accent'] ?? null) === 'ocean', 'profile did not return the saved accent');
+    check(($profile[1]['user_preferences']['onboarding']['dismissed'] ?? null) === true, 'theme patch did not preserve onboarding');
+    $badName = request('PATCH', '/me', ['display_name' => ['wrong type']], $cookie, $csrf);
+    expectStatus($badName, 422, 'display names must be text');
+    expectStatus(request('PATCH', '/me', ['display_name' => str_repeat('é', 121)], $cookie, $csrf), 422, 'display names over the storage limit');
     echo "HTTP profile preferences passed\n";
 
     // 2. Vault setup, persistence, idempotent retry and conflicting retry.
@@ -253,6 +269,28 @@ try {
     $isolated = request('GET', '/me/encrypted-records/' . $recordId, null, $other[2]);
     expectStatus($isolated, 404, 'cross-account record access');
     check(($isolated[1]['error']['code'] ?? '') === 'ENCRYPTED_RECORD_NOT_FOUND', 'unexpected isolation response');
+    $quickRows = $pdo->prepare(
+        'INSERT INTO vault_quick_unlock_credentials
+         (quick_unlock_id, user_id, device_id, credential_id, credential_record, prf_input, wrapped_vault_key, status)
+         SELECT :quick_id, user_id, device_id, :credential_id, :record, :prf, :wrapper, :status
+         FROM user_sessions WHERE session_id = :session_id'
+    );
+    $quickSessionId = $login[1]['session']['session_id'];
+    foreach (['pending', 'active'] as $status) {
+        $quickIds[$status] = 'quick_' . bin2hex(random_bytes(10));
+        $quickRows->execute([
+            ':quick_id' => $quickIds[$status], ':credential_id' => bin2hex(random_bytes(16)),
+            ':record' => '{}', ':prf' => str_repeat('p', 32), ':wrapper' => str_repeat('w', 40),
+            ':status' => $status, ':session_id' => $quickSessionId,
+        ]);
+        $quickStatus = request('GET', '/me/vault/quick-unlock', null, $cookie);
+        expectStatus($quickStatus, 200, 'Quick Unlock status');
+        $expectedQuickId = $status === 'active' ? $quickIds['active'] : null;
+        check($quickStatus[1]['quick_unlock_id'] === $expectedQuickId
+            && $quickStatus[1]['status'] === ($status === 'active' ? 'enrolled' : 'not_enrolled'),
+            'Quick Unlock status did not select its active credential');
+    }
+    echo "HTTP Quick Unlock status passed\n";
     // 3b. Vault unlock grace over HTTP: create, redeem, activity, lock; key-bearing responses are not cacheable.
     expectStatus(request('POST', '/me/vault/unlock-grace', [], $cookie), 403, 'unlock grace without CSRF');
     $grace = request('POST', '/me/vault/unlock-grace', [], $cookie, $csrf);
@@ -530,9 +568,17 @@ try {
     expectStatus(request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]), 200, 'sign-in with the new email');
     $otherAccountSession = request('POST', '/auth/sessions/password', ['email' => $newEmail, 'password' => $resetPassword]);
     expectStatus($otherAccountSession, 200, 'second live session before password change');
+    expectStatus(request('POST', '/auth/password-reset/request', ['email' => $newEmail]), 202, 'issue reset link before password change');
+    $preChangeReset = mailedToken($newEmail, '#/password-reset/([^\s]+)#');
     expectStatus(request('PATCH', '/me/auth-methods/password', ['password' => 'account-changed-password'], $resetCookie, $resetCsrf), 200, 'change account password');
     expectStatus(request('GET', '/me', null, $resetCookie), 200, 'current session after password change');
     expectStatus(request('GET', '/me', null, $otherAccountSession[2]), 401, 'other session revoked by password change');
+    expectStatus(request('POST', '/auth/password-reset/confirm', ['reset_token' => $preChangeReset, 'password' => $rejectedPassword]), 422, 'password change invalidated the prior reset link');
+    $deactivatePath = '/auth/invitations/' . $created[1]['invite_id'] . '/account';
+    expectStatus(request('DELETE', $deactivatePath, null, $resetCookie, $resetCsrf), 403, 'member cannot deactivate an invited account');
+    expectStatus(request('DELETE', $deactivatePath, null, $ownerCookie, $ownerCsrf), 204, 'inviting owner can deactivate an accepted account');
+    expectStatus(request('GET', '/me', null, $resetCookie), 401, 'deactivation revokes the member session');
+    expectStatus(request('DELETE', $deactivatePath, null, $ownerCookie, $ownerCsrf), 404, 'already deactivated account');
     echo "HTTP email change security passed\n";
 
     // 7. Rate limiting tells the client how long to wait.

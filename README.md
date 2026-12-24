@@ -126,7 +126,8 @@ Rate limiting, audit logs and session records all identify the client through
   `/api/v1/*` from Vercel. It sends `X-Budget-Proxy-Secret`,
   `X-Budget-Client-IP` and `X-Budget-Client-Proto`. The backend honors the
   last two only when the secret matches `TRUSTED_PROXY_SECRET` (constant-time
-  compare, minimum 32 characters).
+  compare, minimum 32 characters). It also forwards the separate
+  `X-Budget-Device-ID` hint so sessions from one browser are grouped together.
 - Generate the secret with `openssl rand -hex 32` and set the same value as
   `TRUSTED_PROXY_SECRET` in the backend environment and in the Vercel project
   (server-only, never `NEXT_PUBLIC_`). Rotate by updating both.
@@ -263,19 +264,19 @@ The certificate cache defaults to `storage/google-certs-cache.json`.
 the provider-neutral method inventory. See
 [`docs/auth-identity-transition.md`](docs/auth-identity-transition.md) and run
 `php scripts/verify_auth_identity_retirement.php` after deployment.
-Multi-method mutation remains intentionally disabled until the next phase.
+Password and Google methods can be managed with recent authentication. Each account must retain one of these methods.
 
 ## Email delivery
 - `MAIL_TRANSPORT=log`: writes emails to `storage/mail.log` (local dev default)
-- `MAIL_TRANSPORT=resend`: sends real emails via Resend API (`RESEND_API_KEY` required)
+- `MAIL_TRANSPORT=resend`: sends email through Resend. Set `RESEND_API_KEY` and `MAIL_FROM_EMAIL`. Unknown transport names and failed log writes return an error.
 - Invite creation and email-change requests both send email as part of request handling.
 - Invite creation and invite listing require the `owner` role. Invites can assign `admin` or `member`.
 
 ## Notes
-- The schema and migrations use `utf8mb4_unicode_ci` so they work cleanly on MariaDB as well as MySQL-compatible setups.
+- The schema supports MySQL and MariaDB. Record IDs and other case-sensitive identifiers use binary collations.
 - `scripts/migrate.php` is safe for repeat runs. On an empty database it applies `schema.sql` (the baseline) and records any migration files as applied; on an existing database it applies new `migrations/*.sql` files in filename order. It refuses a database that has tables but no `schema_migrations` ledger.
 - The pre-baseline migration history (49 files, 2026-03 to 2026-08) was squashed into `schema.sql`; the original files remain in git history.
-- Tokens/codes are not returned in API responses.
+- Invitation links, password-reset links, and email verification codes are delivered by email. Native sessions return their credentials in the API response.
 - Session create/sign-in responses include `session.csrf_token` for cookie-session CSRF protection.
 - Session cookie is always `HttpOnly` + `SameSite=Lax`; `Secure` is enabled when `SESSION_COOKIE_SECURE=true` (or auto-enabled in production when unset).
 - Auth, invitation, profile-change, email-change, and account-conversion endpoints are rate limited and return `429 RATE_LIMITED` when exceeded, with a

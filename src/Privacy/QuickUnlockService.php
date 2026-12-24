@@ -102,8 +102,12 @@ final class QuickUnlockService
         $this->states->requireEncryptedAuthority($auth->userId());
         $this->vaultRequired($auth->userId());
         $rows = $this->repository->activeForDevice($auth->userId(), (string) ($auth->deviceId ?: $auth->sessionId));
-        $active = count(array_filter($rows, static fn (array $row): bool => (string) $row['status'] === 'active'));
-        return ['status' => $active > 0 ? 'enrolled' : 'not_enrolled', 'quick_unlock_id' => $active > 0 ? (string) $rows[0]['quick_unlock_id'] : null, 'profile_version' => self::PROFILE];
+        foreach ($rows as $row) {
+            if ($row['status'] === 'active') {
+                return ['status' => 'enrolled', 'quick_unlock_id' => (string) $row['quick_unlock_id'], 'profile_version' => self::PROFILE];
+            }
+        }
+        return ['status' => 'not_enrolled', 'quick_unlock_id' => null, 'profile_version' => self::PROFILE];
     }
 
     public function assertionComplete(AuthContext $auth, Request $request, array $payload): array

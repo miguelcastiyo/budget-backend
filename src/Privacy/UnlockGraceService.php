@@ -27,6 +27,8 @@ use Throwable;
 final class UnlockGraceService
 {
     public const UNAVAILABLE = 'UNLOCK_GRACE_UNAVAILABLE';
+    public const DEFAULT_IDLE_SECONDS = 600;
+    public const DEFAULT_MAX_HOURS = 12;
 
     public function __construct(
         private readonly Config $config,
@@ -112,8 +114,8 @@ final class UnlockGraceService
     }
 
     private function enabled(): bool { return $this->idleSeconds() > 0 && $this->maxAgeSeconds() > 0; }
-    private function idleSeconds(): int { return max(0, $this->config->getInt('VAULT_UNLOCK_GRACE_IDLE_SECONDS', 600)); }
-    private function maxAgeSeconds(): int { return max(0, $this->config->getInt('VAULT_UNLOCK_GRACE_MAX_HOURS', 12)) * 3600; }
+    private function idleSeconds(): int { return max(0, $this->config->getInt('VAULT_UNLOCK_GRACE_IDLE_SECONDS', self::DEFAULT_IDLE_SECONDS)); }
+    private function maxAgeSeconds(): int { return max(0, $this->config->getInt('VAULT_UNLOCK_GRACE_MAX_HOURS', self::DEFAULT_MAX_HOURS)) * 3600; }
 
     /** @param array{grace_id:string,grace_key:string,expires_at:string} $grace */
     private function response(array $grace): array

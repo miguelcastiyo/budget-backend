@@ -79,6 +79,9 @@ $passwordRejection = static function (string $password): ?string {
 $assert($passwordRejection('') === 'must be at least 8 characters', 'empty password is rejected');
 $assert($passwordRejection(str_repeat('a', 7)) === 'must be at least 8 characters', '7-byte password is rejected');
 $assert($passwordRejection(str_repeat('a', 8)) === null, '8-byte password is accepted');
+$assert($passwordRejection(str_repeat('é', 4)) === 'must be at least 8 characters', 'the minimum counts characters');
+$assert($passwordRejection(str_repeat('é', 8)) === null, 'eight multibyte characters are accepted');
+$assert($passwordRejection("password\0") === 'must be valid UTF-8 without null characters', 'null characters are rejected before bcrypt');
 $assert($passwordRejection(str_repeat('a', 72)) === null, '72-byte password is accepted');
 $assert($passwordRejection(str_repeat('a', 73)) === 'must be at most 72 bytes', '73-byte password is rejected instead of truncated');
 $assert($passwordRejection(str_repeat('é', 36)) === null, '72-byte multibyte password is accepted');

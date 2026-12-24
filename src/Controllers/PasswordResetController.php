@@ -67,10 +67,7 @@ final class PasswordResetController
                 return $genericResponse;
             }
 
-            $cancelPending = $this->pdo->prepare(
-                "UPDATE password_reset_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'pending'"
-            );
-            $cancelPending->execute([':user_id' => $user['id']]);
+            $this->passwords->cancelPendingResets((int) $user['id']);
 
             $insert = $this->pdo->prepare(
                 "INSERT INTO password_reset_requests (request_id, user_id, reset_token_hash, status, expires_at) VALUES (:request_id, :user_id, :reset_token_hash, 'pending', :expires_at)"

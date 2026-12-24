@@ -44,7 +44,7 @@ final class InvitationController
         $this->auth->requireRole($ctx, ['owner']);
 
         $payload = $request->json();
-        $inviteeName = trim((string) ($payload['invitee_name'] ?? ''));
+        $inviteeName = UserProfileRules::validateDisplayName($payload['invitee_name'] ?? null, 'invitee_name');
         $email = trim((string) ($payload['email'] ?? ''));
         $role = (string) ($payload['role'] ?? '');
         $expiresAtInput = trim((string) ($payload['expires_at'] ?? ''));
@@ -52,11 +52,6 @@ final class InvitationController
         $emailBody = trim((string) ($payload['email_body'] ?? ''));
         $authMethod = 'google_or_password';
 
-        if ($inviteeName === '' || strlen($inviteeName) > 120) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'invitee_name', 'message' => 'is required and must be 120 characters or fewer'],
-            ]);
-        }
         if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                 ['field' => 'email', 'message' => 'must be a valid email'],
@@ -357,11 +352,11 @@ SQL;
         $payload = $request->json();
 
         $inviteToken = trim((string) ($payload['invite_token'] ?? ''));
-        $displayName = trim((string) ($payload['display_name'] ?? ''));
+        $displayName = UserProfileRules::validateDisplayName($payload['display_name'] ?? null);
         $password = (string) ($payload['password'] ?? '');
         $clientType = (string) ($payload['client_type'] ?? 'web');
 
-        if ($inviteToken === '' || $displayName === '') {
+        if ($inviteToken === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
         PasswordPolicy::assertAcceptable($password);
@@ -430,7 +425,7 @@ SQL;
 
         $inviteToken = trim((string) ($payload['invite_token'] ?? ''));
         $googleIdToken = trim((string) ($payload['google_id_token'] ?? ''));
-        $displayName = trim((string) ($payload['display_name'] ?? ''));
+        $displayName = UserProfileRules::validateDisplayName($payload['display_name'] ?? null, optional: true);
         $clientType = (string) ($payload['client_type'] ?? 'web');
 
         if ($inviteToken === '' || $googleIdToken === '') {
@@ -589,7 +584,7 @@ SQL;
     {
         $candidate = trim((string) ($googleName ?? ''));
         if ($candidate !== '') {
-            return $candidate;
+            return mb_substr($candidate, 0, UserProfileRules::DISPLAY_NAME_MAX_LENGTH, 'UTF-8');
         }
 
         $candidate = trim($inviteeName);

@@ -57,12 +57,7 @@ final class ProfileController
         $ctx = $this->auth->requireAuth($request);
         $payload = $request->json();
 
-        $displayName = trim((string) ($payload['display_name'] ?? ''));
-        if ($displayName === '') {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'display_name', 'message' => 'is required'],
-            ]);
-        }
+        $displayName = UserProfileRules::validateDisplayName($payload['display_name'] ?? null);
 
         $previousDisplayName = (string) $ctx->user['display_name'];
         if ($displayName !== $previousDisplayName) {
@@ -109,10 +104,7 @@ final class ProfileController
             ]);
         }
 
-        $current = $this->fetchPreferences($ctx->userId());
-        $next = $current;
-        $next['onboarding']['dismissed'] = $payload['onboarding_dismissed'];
-        $this->savePreferences($ctx->userId(), UserProfileRules::validatedPreferences($next));
+        $this->patchPreferences($ctx, ['onboarding' => ['dismissed' => $payload['onboarding_dismissed']]]);
 
         return Response::json([
             'onboarding_dismissed' => (bool) $payload['onboarding_dismissed'],
@@ -127,9 +119,7 @@ final class ProfileController
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
 
-        $current = $this->fetchPreferences($ctx->userId());
-        $next = $this->mergePreferences($current, $payload);
-        $this->savePreferences($ctx->userId(), $next);
+        [$current, $next] = $this->patchPreferences($ctx, $payload);
 
         if ($next !== $current) {
             $this->audit->record(
@@ -147,6 +137,19 @@ final class ProfileController
         }
 
         return Response::json($next);
+    }
+
+    /** @return array{0:array,1:array} */
+    private function patchPreferences(AuthContext $auth, array $patch): array
+    {
+        return (new SessionTransaction($this->pdo))->run(function () use ($auth, $patch): array {
+            $current = $this->fetchPreferencesForUpdate($auth->userId());
+            $next = $this->mergePreferences($current, $patch);
+            if ($next !== $current) {
+                $this->savePreferences($auth->userId(), $next);
+            }
+            return [$current, $next];
+        });
     }
 
     /** @param array<string,mixed> $preferences */
@@ -297,10 +300,7 @@ final class ProfileController
                 "UPDATE email_change_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'verification_pending'"
             );
             $cancelEmailChanges->execute([':user_id' => $userId]);
-            $cancelPasswordResets = $this->pdo->prepare(
-                "UPDATE password_reset_requests SET status = 'cancelled' WHERE user_id = :user_id AND status = 'pending'"
-            );
-            $cancelPasswordResets->execute([':user_id' => $userId]);
+            $this->passwords->cancelPendingResets($userId);
 
             $this->audit->record(
                 $request,
@@ -468,9 +468,9 @@ final class ProfileController
     }
 
     /** @return array<string,mixed> */
-    private function fetchPreferences(int $userId): array
+    private function fetchPreferencesForUpdate(int $userId): array
     {
-        $stmt = $this->pdo->prepare('SELECT user_preferences FROM users WHERE id = :id LIMIT 1');
+        $stmt = $this->pdo->prepare('SELECT user_preferences FROM users WHERE id = :id LIMIT 1 FOR UPDATE');
         $stmt->execute([':id' => $userId]);
         $row = $stmt->fetch();
 
@@ -487,6 +487,7 @@ final class ProfileController
      */
     private function mergePreferences(array $current, array $patch): array
     {
+        $this->rejectUnknownPreferenceKeys($patch, ['appearance', 'onboarding']);
         $next = $current;
 
         if (array_key_exists('appearance', $patch)) {
@@ -496,9 +497,10 @@ final class ProfileController
                 ]);
             }
 
+            $this->rejectUnknownPreferenceKeys($patch['appearance'], ['theme', 'accent'], 'appearance.');
             $nextAppearance = is_array($next['appearance'] ?? null) ? $next['appearance'] : [];
             if (array_key_exists('theme', $patch['appearance'])) {
-                $theme = (string) $patch['appearance']['theme'];
+                $theme = $patch['appearance']['theme'];
                 if (!in_array($theme, ['light', 'dark', 'system'], true)) {
                     throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                         ['field' => 'appearance.theme', 'message' => 'must be light, dark, or system'],
@@ -525,6 +527,7 @@ final class ProfileController
                 ]);
             }
 
+            $this->rejectUnknownPreferenceKeys($patch['onboarding'], ['dismissed'], 'onboarding.');
             $nextOnboarding = is_array($next['onboarding'] ?? null) ? $next['onboarding'] : [];
             if (array_key_exists('dismissed', $patch['onboarding'])) {
                 if (!is_bool($patch['onboarding']['dismissed'])) {
@@ -538,14 +541,18 @@ final class ProfileController
             $next['onboarding'] = $nextOnboarding;
         }
 
-        $unsupported = array_diff(array_keys($patch), ['appearance', 'onboarding']);
-        if ($unsupported !== []) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => (string) array_values($unsupported)[0], 'message' => 'is not supported'],
-            ]);
-        }
-
         return UserProfileRules::validatedPreferences($next);
+    }
+
+    private function rejectUnknownPreferenceKeys(array $patch, array $allowed, string $prefix = ''): void
+    {
+        foreach (array_keys($patch) as $key) {
+            if (!in_array($key, $allowed, true)) {
+                throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
+                    ['field' => $prefix . $key, 'message' => 'is not supported'],
+                ]);
+            }
+        }
     }
 
     /** @return array<string,mixed> */
