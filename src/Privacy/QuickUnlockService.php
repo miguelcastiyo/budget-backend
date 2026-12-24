@@ -112,11 +112,52 @@ final class QuickUnlockService
 
     public function assertionComplete(AuthContext $auth, Request $request, array $payload): array
     {
-        $this->interactive($auth); $this->states->requireEncryptedAuthority($auth->userId()); $this->vaultRequired($auth->userId()); $challenge=$this->consume($auth,$payload,self::PURPOSE_ASSERT);$credential=$this->credential($payload);$row=$this->repository->findActiveByCredential($auth->userId(),(string)($auth->deviceId ?: $auth->sessionId),$credential->rawId);if($row===null)throw new HttpException(403,'QUICK_UNLOCK_DEVICE_MISMATCH','Quick Unlock is not authorized for this device');$options=$this->deserialize($challenge['options_json'],PublicKeyCredentialRequestOptions::class);
-        try { if(!$credential->response instanceof AuthenticatorAssertionResponse)throw new \RuntimeException('Invalid assertion response');$record=$this->deserialize($row['credential_record'],\Webauthn\CredentialRecord::class);$updated=AuthenticatorAssertionResponseValidator::create($this->ceremonyFactory()->requestCeremony())->check($record,$credential->response,$options,$this->rpId(),$credential->response->userHandle); } catch(Throwable){throw new HttpException(422,'WEBAUTHN_VERIFICATION_FAILED','WebAuthn verification failed');}
-        $updatedJson=$this->serialize($updated); $wrapped=(string)$row['wrapped_vault_key'];
-        if ((string)$row['status']==='pending') { $wrapped=$this->binary($payload['wrapped_vault_key']??null,'wrapped_vault_key',40,512); $this->repository->activate((string)$row['quick_unlock_id'],$wrapped,$updatedJson,$updated->counter); } else { $this->repository->updateAssertion((string)$row['quick_unlock_id'],$updatedJson,$updated->counter); }
-        return ['quick_unlock_id'=>(string)$row['quick_unlock_id'],'profile_version'=>self::PROFILE,'status'=>'active','prf_input'=>$this->b64((string)$row['prf_input']),'wrapped_vault_key'=>$this->b64($wrapped)];
+        $this->interactive($auth);
+        $userId = $auth->userId();
+        $this->states->requireEncryptedAuthority($userId);
+        $this->vaultRequired($userId);
+        // Consume outside the transaction so a failed assertion cannot reuse its challenge.
+        $challenge = $this->consume($auth, $payload, self::PURPOSE_ASSERT);
+        $credential = $this->credential($payload);
+        $options = $this->deserialize($challenge['options_json'], PublicKeyCredentialRequestOptions::class);
+
+        $transaction = new SessionTransaction($this->pdo);
+        return $transaction->run(function () use ($transaction, $auth, $userId, $credential, $options, $payload): array {
+            $transaction->lockAccount($userId);
+            $transaction->lockSession($auth);
+            $deviceId = $auth->deviceId ?: $auth->sessionId;
+            $row = $this->repository->lockActiveCredential($userId, $deviceId, $credential->rawId);
+            if ($row === null) {
+                throw new HttpException(403, 'QUICK_UNLOCK_DEVICE_MISMATCH', 'Quick Unlock is not authorized for this device');
+            }
+            try {
+                if (!$credential->response instanceof AuthenticatorAssertionResponse) {
+                    throw new \RuntimeException('Invalid assertion response');
+                }
+                $record = $this->deserialize($row['credential_record'], \Webauthn\CredentialRecord::class);
+                $updated = AuthenticatorAssertionResponseValidator::create($this->ceremonyFactory()->requestCeremony())
+                    ->check($record, $credential->response, $options, $this->rpId(), $credential->response->userHandle);
+            } catch (Throwable) {
+                throw new HttpException(422, 'WEBAUTHN_VERIFICATION_FAILED', 'WebAuthn verification failed');
+            }
+
+            $id = (string) $row['quick_unlock_id'];
+            $updatedJson = $this->serialize($updated);
+            $wrapped = (string) $row['wrapped_vault_key'];
+            if ($row['status'] === 'pending') {
+                $wrapped = $this->binary($payload['wrapped_vault_key'] ?? null, 'wrapped_vault_key', 40, 512);
+                $this->repository->activate($id, $wrapped, $updatedJson, $updated->counter);
+            } else {
+                $this->repository->updateAssertion($id, $updatedJson, $updated->counter);
+            }
+            return [
+                'quick_unlock_id' => $id,
+                'profile_version' => self::PROFILE,
+                'status' => 'active',
+                'prf_input' => $this->b64((string) $row['prf_input']),
+                'wrapped_vault_key' => $this->b64($wrapped),
+            ];
+        });
     }
 
     public function revoke(AuthContext $auth, Request $httpRequest, string $id): void

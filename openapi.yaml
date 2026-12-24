@@ -99,9 +99,12 @@ paths:
     post:
       tags: [Vault]
       summary: Verify a Quick Unlock assertion and return an opaque Vault-key wrapper
+      description: Completion requires a live session and a credential still authorized for the current device.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '200': {description: Opaque wrapped Vault key and PRF input; no plaintext or raw key}
+        '401': {description: Account or session is unavailable}
+        '403': {description: Credential is unavailable for this device}
         '422': {description: Invalid assertion}
   /me/vault/quick-unlock/{quick_unlock_id}:
     delete:

@@ -357,28 +357,85 @@ try {
     $isolated = request('GET', '/me/encrypted-records/' . $recordId, null, $other[2]);
     expectStatus($isolated, 404, 'cross-account record access');
     check(($isolated[1]['error']['code'] ?? '') === 'ENCRYPTED_RECORD_NOT_FOUND', 'unexpected isolation response');
-    $quickRows = $pdo->prepare(
-        'INSERT INTO vault_quick_unlock_credentials
-         (quick_unlock_id, user_id, device_id, credential_id, credential_record, prf_input, wrapped_vault_key, status)
-         SELECT :quick_id, user_id, device_id, :credential_id, :record, :prf, :wrapper, :status
-         FROM user_sessions WHERE session_id = :session_id'
+    $quickBase = '/me/vault/quick-unlock';
+    expectStatus(request('POST', '/auth/sessions/reauth', ['method' => 'password', 'password' => $password], $cookie, $csrf), 200, 'reauthenticate for Quick Unlock registration');
+    $quickAuthenticator = new SoftwareAuthenticator();
+    $prfInput = b64url(random_bytes(32));
+    $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock registration options');
+    $quickRegistration = request('POST', $quickBase . '/registration/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->register($quickOptions[1]),
+        'prf_input' => $prfInput,
+    ], $cookie, $csrf);
+    expectStatus($quickRegistration, 201, 'Quick Unlock registration');
+    $quickId = $quickRegistration[1]['quick_unlock_id'];
+    check($quickRegistration[1]['status'] === 'pending', 'Quick Unlock registration should be pending');
+    $quickStatus = request('GET', $quickBase, null, $cookie);
+    expectStatus($quickStatus, 200, 'pending Quick Unlock status');
+    check($quickStatus[1]['status'] === 'not_enrolled' && $quickStatus[1]['quick_unlock_id'] === null, 'pending Quick Unlock was reported as enrolled');
+
+    $wrapped = b64url(random_bytes(48));
+    $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'pending Quick Unlock assertion options');
+    $activated = request('POST', $quickBase . '/assertion/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->assert($quickOptions[1]),
+        'wrapped_vault_key' => $wrapped,
+    ], $cookie, $csrf);
+    expectStatus($activated, 200, 'activate Quick Unlock');
+    check($activated[1]['wrapped_vault_key'] === $wrapped && $activated[1]['prf_input'] === $prfInput, 'Quick Unlock activation returned the wrong wrapper');
+    $quickStatus = request('GET', $quickBase, null, $cookie);
+    expectStatus($quickStatus, 200, 'active Quick Unlock status');
+    check($quickStatus[1]['status'] === 'enrolled' && $quickStatus[1]['quick_unlock_id'] === $quickId, 'activated Quick Unlock credential was not reported');
+
+    // A challenge issued to a valid session still requires a live session at completion.
+    $secondCookie = $secondLogin[2];
+    $secondCsrf = $secondLogin[1]['session']['csrf_token'];
+    $quickOptions = request('POST', $quickBase . '/assertion/options', [], $secondCookie, $secondCsrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock assertion options for another session on the device');
+    $quickPayload = [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->assert($quickOptions[1]),
+    ];
+    $config = \App\Core\Config::load($root);
+    $quickRequest = new \App\Http\Request(
+        'POST', '/api/v1' . $quickBase . '/assertion/complete', json_encode($quickPayload, JSON_THROW_ON_ERROR),
+        [], ['sid' => substr($secondCookie, strlen('sid='))], [], [], ['X-CSRF-Token' => $secondCsrf]
     );
-    $quickSessionId = $login[1]['session']['session_id'];
-    foreach (['pending', 'active'] as $status) {
-        $quickIds[$status] = 'quick_' . bin2hex(random_bytes(10));
-        $quickRows->execute([
-            ':quick_id' => $quickIds[$status], ':credential_id' => bin2hex(random_bytes(16)),
-            ':record' => '{}', ':prf' => str_repeat('p', 32), ':wrapper' => str_repeat('w', 40),
-            ':status' => $status, ':session_id' => $quickSessionId,
-        ]);
-        $quickStatus = request('GET', '/me/vault/quick-unlock', null, $cookie);
-        expectStatus($quickStatus, 200, 'Quick Unlock status');
-        $expectedQuickId = $status === 'active' ? $quickIds['active'] : null;
-        check($quickStatus[1]['quick_unlock_id'] === $expectedQuickId
-            && $quickStatus[1]['status'] === ($status === 'active' ? 'enrolled' : 'not_enrolled'),
-            'Quick Unlock status did not select its active credential');
+    $quickConnection = \App\Database\Connection::make($config);
+    $inFlightAuth = (new \App\Auth\AuthService($quickConnection, $config))->requireAuth($quickRequest, touch: false);
+    expectStatus(request('DELETE', '/auth/sessions/current', null, $secondCookie, $secondCsrf), 204, 'revoke Quick Unlock session before completion');
+    $quickService = new \App\Privacy\QuickUnlockService(
+        $quickConnection, $config, new \App\Privacy\FinancialPrivacyStateService($quickConnection),
+        new \App\Privacy\VaultRepository($quickConnection), new \App\Privacy\RecentAuthGuard($config),
+        new \App\Privacy\QuickUnlockRepository($quickConnection), new \App\Security\AuditLogger($quickConnection)
+    );
+    try {
+        $quickService->assertionComplete($inFlightAuth, $quickRequest, $quickPayload);
+        throw new RuntimeException('Quick Unlock completion did not recheck the acting session');
+    } catch (\App\Http\HttpException $error) {
+        check($error->status === 401, 'Quick Unlock completion did not reject the revoked session');
     }
-    echo "HTTP Quick Unlock status passed\n";
+
+    $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'active Quick Unlock assertion options');
+    $completed = request('POST', $quickBase . '/assertion/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->assert($quickOptions[1]),
+    ], $cookie, $csrf);
+    expectStatus($completed, 200, 'complete active Quick Unlock assertion from the live session');
+    check($completed[1]['wrapped_vault_key'] === $wrapped, 'active Quick Unlock assertion returned the wrong wrapper');
+    $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
+    expectStatus($quickOptions, 200, 'Quick Unlock options before credential revocation');
+    expectStatus(request('DELETE', $quickBase . '/' . $quickId, null, $cookie, $csrf), 200, 'revoke Quick Unlock credential');
+    $revokedAssertion = request('POST', $quickBase . '/assertion/complete', [
+        'challenge_id' => $quickOptions[1]['challenge_id'],
+        'credential' => $quickAuthenticator->assert($quickOptions[1]),
+    ], $cookie, $csrf);
+    expectStatus($revokedAssertion, 403, 'refuse Quick Unlock after credential revocation');
+    check(($revokedAssertion[1]['error']['code'] ?? '') === 'QUICK_UNLOCK_DEVICE_MISMATCH', 'wrong error for revoked Quick Unlock credential');
+    echo "HTTP Quick Unlock assertion lifecycle passed\n";
     // 3b. Vault unlock grace over HTTP: create, redeem, activity, lock; key-bearing responses are not cacheable.
     expectStatus(request('POST', '/me/vault/unlock-grace', [], $cookie), 403, 'unlock grace without CSRF');
     $grace = request('POST', '/me/vault/unlock-grace', [], $cookie, $csrf);

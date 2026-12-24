@@ -36,5 +36,8 @@ Removing a device revokes Budget authorization, not an external Apple,
 iCloud, browser, or credential-manager passkey. A credential that remains
 available elsewhere cannot retrieve the removed device's wrapper because
 assertion completion is still bound to the active Budget device authorization.
+Completion checks the current account, session, and credential in the same
+transaction that records the assertion. A challenge from an earlier session
+state cannot authorize an unlock after the session or credential is revoked.
 An offline browser may retain already-decrypted runtime memory until it next
 contacts the service; the backend makes no remote RAM-erasure claim.
