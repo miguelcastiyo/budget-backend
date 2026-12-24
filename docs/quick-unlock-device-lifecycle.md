@@ -14,8 +14,11 @@ The lifecycle semantics are deliberately distinct:
 
 - Sign out revokes the current session only. It does not remove the Budget
   device or disable its Quick Unlock authorization.
-- Disable Quick Unlock revokes the device's wrapper authorization while leaving
-  the device and sessions active.
+- Disable Quick Unlock revokes all active and pending credentials for the
+  current device while leaving its sessions active. It is safe to retry.
+- A successful replacement retires other credentials for the same device in the
+  transaction that saves or activates the replacement. Until activation, a
+  pending replacement leaves the existing active credential authorized.
 - Remove Device revokes all sessions and active or pending Quick Unlock
   credentials for the device in one transaction. Repeating the removal is
   idempotent while a session or credential row still identifies the device.
@@ -31,6 +34,9 @@ existing cookie-session CSRF protection. The device response exposes only
 coarse display metadata and `enabled`, `pending`, or `not_enabled` Quick Unlock
 status. It never exposes credential IDs, public key
 material, PRF input, wrapper bytes, or Vault material.
+
+Deploy the backend's `DELETE /api/v1/me/vault/quick-unlock` route before the
+Settings client that uses device-wide Disable.
 
 Removing a device revokes Budget authorization, not an external Apple,
 iCloud, browser, or credential-manager passkey. A credential that remains

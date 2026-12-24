@@ -48,6 +48,7 @@ putenv('RATE_LIMIT_PASSWORD_RESET_REQUEST_MAX=6');
 putenv('WEBAUTHN_RP_ID=localhost');
 putenv('WEBAUTHN_ALLOWED_ORIGINS=http://localhost:3000');
 putenv('RATE_LIMIT_AUTH_MAX=20');
+putenv('RATE_LIMIT_QUICK_UNLOCK_MAX=40');
 putenv('RECENT_AUTH_WINDOW_SECONDS=900');
 $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
 if (!$socket) throw new RuntimeException("Cannot reserve HTTP port: {$error}");
@@ -450,9 +451,81 @@ try {
     ], $cookie, $csrf);
     expectStatus($completed, 200, 'complete active Quick Unlock assertion from the live session');
     check($completed[1]['wrapped_vault_key'] === $wrapped, 'active Quick Unlock assertion returned the wrong wrapper');
+    $credentialStates = $pdo->prepare('SELECT quick_unlock_id, status FROM vault_quick_unlock_credentials WHERE user_id = ? AND device_id = ? ORDER BY id');
+    $retiredQuickIds = [];
+    $activeQuickId = $quickId;
+    foreach (['pending', 'active'] as $registrationStatus) {
+        $quickAuthenticator = new SoftwareAuthenticator();
+        $quickOptions = request('POST', $quickBase . '/registration/options', ['prf_input' => $prfInput], $cookie, $csrf);
+        expectStatus($quickOptions, 200, 'Quick Unlock replacement registration options');
+        $registrationPayload = [
+            'challenge_id' => $quickOptions[1]['challenge_id'],
+            'credential' => $quickAuthenticator->register($quickOptions[1]),
+            'prf_input' => $prfInput,
+        ];
+        if ($registrationStatus === 'active') {
+            $registrationPayload['wrapped_vault_key'] = $wrapped;
+        }
+        $replacement = request('POST', $quickBase . '/registration/complete', $registrationPayload, $cookie, $csrf);
+        expectStatus($replacement, 201, 'register Quick Unlock replacement');
+        $replacementId = $replacement[1]['quick_unlock_id'];
+        check($replacement[1]['status'] === $registrationStatus, 'unexpected replacement registration status');
+
+        if ($registrationStatus === 'pending') {
+            $credentialStates->execute([$users[0][0], $browserDeviceId]);
+            check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === [$activeQuickId => 'active', $replacementId => 'pending'], 'pending replacement retired the active credential early');
+            $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
+            expectStatus($quickOptions, 200, 'pending replacement assertion options');
+            expectStatus(request('POST', $quickBase . '/assertion/complete', [
+                'challenge_id' => $quickOptions[1]['challenge_id'],
+                'credential' => $quickAuthenticator->assert($quickOptions[1]),
+                'wrapped_vault_key' => $wrapped,
+            ], $cookie, $csrf), 200, 'activate Quick Unlock replacement');
+        }
+
+        $retiredQuickIds[$activeQuickId] = 'revoked';
+        $activeQuickId = $replacementId;
+        $credentialStates->execute([$users[0][0], $browserDeviceId]);
+        check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === $retiredQuickIds + [$activeQuickId => 'active'], 'active replacement left other device enrollments authorized');
+    }
     $quickOptions = request('POST', $quickBase . '/assertion/options', [], $cookie, $csrf);
-    expectStatus($quickOptions, 200, 'Quick Unlock options before credential revocation');
-    expectStatus(request('DELETE', $quickBase . '/' . $quickId, null, $cookie, $csrf), 200, 'revoke Quick Unlock credential');
+    expectStatus($quickOptions, 200, 'Quick Unlock options before device-wide disable');
+    // Existing installations can already have multiple active and pending rows on a device.
+    $legacyQuick = $pdo->prepare(
+        'INSERT INTO vault_quick_unlock_credentials
+         (quick_unlock_id, user_id, device_id, credential_id, credential_record, prf_input, wrapped_vault_key, status)
+         VALUES (?, ?, ?, ?, JSON_OBJECT(), ?, ?, ?)'
+    );
+    $legacyActive = 'quick_' . bin2hex(random_bytes(10));
+    $legacyPending = 'quick_' . bin2hex(random_bytes(10));
+    $otherDeviceQuick = 'quick_' . bin2hex(random_bytes(10));
+    $otherAccountQuick = 'quick_' . bin2hex(random_bytes(10));
+    $otherDeviceId = 'dev_' . bin2hex(random_bytes(16));
+    foreach ([
+        [$legacyActive, $users[0][0], $browserDeviceId, 'active'],
+        [$legacyPending, $users[0][0], $browserDeviceId, 'pending'],
+        [$otherDeviceQuick, $users[0][0], $otherDeviceId, 'active'],
+        [$otherAccountQuick, $users[1][0], $browserDeviceId, 'active'],
+    ] as [$id, $userId, $deviceId, $status]) {
+        $legacyQuick->execute([$id, $userId, $deviceId, random_bytes(32), random_bytes(32), random_bytes(40), $status]);
+    }
+    expectStatus(request('DELETE', $quickBase, null, $cookie), 403, 'Quick Unlock disable without CSRF');
+    $withoutProof = request('DELETE', $quickBase, null, $cookie, $csrf, false);
+    expectStatus($withoutProof, 403, 'Quick Unlock disable without recent proof');
+    check(($withoutProof[1]['error']['code'] ?? '') === 'RECENT_AUTH_REQUIRED', 'Quick Unlock disable must require recent authentication');
+    expectStatus(request('DELETE', $quickBase, null, $cookie, $csrf), 204, 'disable all Quick Unlock credentials on the current device');
+    expectStatus(request('DELETE', $quickBase, null, $cookie, $csrf), 204, 'retry Quick Unlock disable');
+    $credentialStates->execute([$users[0][0], $browserDeviceId]);
+    check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === $retiredQuickIds + [
+        $activeQuickId => 'revoked', $legacyActive => 'revoked', $legacyPending => 'revoked',
+    ], 'disable left a credential on the current device authorized');
+    $credentialStates->execute([$users[0][0], $otherDeviceId]);
+    check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === [$otherDeviceQuick => 'active'], 'disable touched another device');
+    $credentialStates->execute([$users[1][0], $browserDeviceId]);
+    check($credentialStates->fetchAll(PDO::FETCH_KEY_PAIR) === [$otherAccountQuick => 'active'], 'disable touched another account');
+    $quickStatus = request('GET', $quickBase, null, $cookie);
+    expectStatus($quickStatus, 200, 'Quick Unlock status after disable');
+    check($quickStatus[1]['status'] === 'not_enrolled' && $quickStatus[1]['quick_unlock_id'] === null, 'disabled device was still enrolled');
     $revokedAssertion = request('POST', $quickBase . '/assertion/complete', [
         'challenge_id' => $quickOptions[1]['challenge_id'],
         'credential' => $quickAuthenticator->assert($quickOptions[1]),

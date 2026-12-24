@@ -75,7 +75,7 @@ paths:
     post:
       tags: [Vault]
       summary: Verify and persist a Quick Unlock registration
-      description: A supplied wrapped_vault_key must decode to exactly 40 bytes.
+      description: A supplied wrapped_vault_key must decode to exactly 40 bytes. An active enrollment retires all other credentials for the current device.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '201': {description: Pending or active Quick Unlock credential}
@@ -96,11 +96,23 @@ paths:
       responses:
         '200': {description: Current-device enrollment status}
         '404': {description: Vault or user is unavailable}
+    delete:
+      tags: [Vault]
+      summary: Disable Quick Unlock on the current device
+      description: Revokes all active and pending Quick Unlock credentials for the authenticated device. Safe to retry.
+      security: [{cookieAuth: []}, {sessionTokenAuth: []}]
+      parameters:
+        - $ref: '#/components/parameters/XCsrfToken'
+      responses:
+        '204': {description: Quick Unlock is disabled on the current device}
+        '403': {description: Recent authentication or cookie-session CSRF proof required}
+        '429':
+          $ref: '#/components/responses/RateLimitedError'
   /me/vault/quick-unlock/assertion/complete:
     post:
       tags: [Vault]
       summary: Verify a Quick Unlock assertion and return an opaque Vault-key wrapper
-      description: Completion requires a live session and a credential still authorized for the current device. Pending activation requires a wrapped_vault_key that decodes to exactly 40 bytes.
+      description: Completion requires a live session and a credential still authorized for the current device. Pending activation requires a wrapped_vault_key that decodes to exactly 40 bytes and retires all other credentials for the device.
       security: [{cookieAuth: []}, {sessionTokenAuth: []}]
       responses:
         '200': {description: Opaque wrapped Vault key and PRF input; no plaintext or raw key}

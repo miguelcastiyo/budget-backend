@@ -228,6 +228,7 @@ final class App
         $add('POST', '/me/vault/quick-unlock/registration/complete', fn(Request $request) => $quickUnlockController->registrationComplete($request));
         $add('POST', '/me/vault/quick-unlock/assertion/options', fn(Request $request) => $quickUnlockController->assertionOptions($request));
         $add('GET', '/me/vault/quick-unlock', fn(Request $request) => $quickUnlockController->status($request));
+        $add('DELETE', '/me/vault/quick-unlock', fn(Request $request) => $quickUnlockController->disable($request));
         $add('POST', '/me/vault/quick-unlock/assertion/complete', fn(Request $request) => $quickUnlockController->assertionComplete($request));
         $add('DELETE', '/me/vault/quick-unlock/{quick_unlock_id}', fn(Request $request, array $params) => $quickUnlockController->revoke($request, $params));
         $add('POST', '/me/vault/unlock-grace', fn(Request $request) => $unlockGraceController->create($request));
@@ -420,7 +421,7 @@ final class App
 
         if (($method === 'GET' && $path === '/me/vault/quick-unlock')
             || ($method === 'POST' && preg_match('#^/me/vault/quick-unlock/(registration|assertion)/(options|complete)$#', $path) === 1)
-            || ($method === 'DELETE' && preg_match('#^/me/vault/quick-unlock/[^/]+$#', $path) === 1)) {
+            || ($method === 'DELETE' && preg_match('#^/me/vault/quick-unlock(?:/[^/]+)?$#', $path) === 1)) {
             $this->hitAuthenticatedRateLimit(
                 $request,
                 'quick-unlock',

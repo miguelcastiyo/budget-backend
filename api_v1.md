@@ -774,7 +774,14 @@ completion also require recent interactive authentication:
 - `POST /api/v1/me/vault/quick-unlock/assertion/options`
 - `POST /api/v1/me/vault/quick-unlock/assertion/complete`
 - `GET /api/v1/me/vault/quick-unlock`
+- `DELETE /api/v1/me/vault/quick-unlock`
 - `DELETE /api/v1/me/vault/quick-unlock/{quick_unlock_id}`
+
+An enrollment replaces other credentials for the device when it becomes active.
+A pending enrollment keeps the existing active credential authorized until then.
+Device-wide Disable uses the authenticated session's device, requires recent
+authentication and cookie-session CSRF proof, and returns `204` even when
+Quick Unlock is already off. The credential-ID endpoint revokes one credential.
 
 The server verifies WebAuthn ceremonies and stores only public credential
 material, non-secret PRF input, device association, counters, and an opaque

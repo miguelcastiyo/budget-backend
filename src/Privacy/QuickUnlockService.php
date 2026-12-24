@@ -78,12 +78,17 @@ final class QuickUnlockService
         $recordJson = $this->serialize($record);
         $prfInput = $this->binary($payload['prf_input'] ?? null, 'prf_input', 32, 32);
         (new SessionTransaction($this->pdo))->withRecentAuth($auth, $this->recentAuth, function () use ($auth, $quickId, $credential, $recordJson, $record, $prfInput, $wrapped, $status): void {
+            $userId = $auth->userId();
+            $deviceId = $auth->deviceId ?: $auth->sessionId;
             $this->repository->insertCredential([
-                'quick_unlock_id' => $quickId, 'user_id' => $auth->userId(),
-                'device_id' => $auth->deviceId ?: $auth->sessionId, 'credential_id' => $credential->rawId,
+                'quick_unlock_id' => $quickId, 'user_id' => $userId,
+                'device_id' => $deviceId, 'credential_id' => $credential->rawId,
                 'credential_record' => $recordJson, 'signature_counter' => $record->counter,
                 'prf_input' => $prfInput, 'wrapped_vault_key' => $wrapped ?? random_bytes(VaultCryptoProfile::WRAPPED_KEY_BYTES), 'status' => $status,
             ]);
+            if ($status === 'active') {
+                $this->repository->revokeByDevice($userId, $deviceId, exceptCredential: $quickId);
+            }
         });
         return ['quick_unlock_id' => $quickId, 'status' => $status, 'needs_activation' => $status === 'pending', 'profile_version' => self::PROFILE];
     }
@@ -147,6 +152,7 @@ final class QuickUnlockService
             if ($row['status'] === 'pending') {
                 $wrapped = $this->wrappedKey($payload['wrapped_vault_key'] ?? null);
                 $this->repository->activate($id, $wrapped, $updatedJson, $updated->counter);
+                $this->repository->revokeByDevice($userId, $deviceId, exceptCredential: $id);
             } else {
                 $this->repository->updateAssertion($id, $updatedJson, $updated->counter);
             }
@@ -160,6 +166,20 @@ final class QuickUnlockService
         });
     }
 
+    public function disable(AuthContext $auth, Request $request): void
+    {
+        $this->interactive($auth);
+        $this->recentAuth->requireRecentInteractiveSession($auth);
+        $userId = $auth->userId();
+        $deviceId = $auth->deviceId ?: $auth->sessionId;
+        $revoked = (new SessionTransaction($this->pdo))->withRecentAuth(
+            $auth, $this->recentAuth, fn(): int => $this->repository->revokeByDevice($userId, $deviceId)
+        );
+        if ($revoked > 0) {
+            $this->auditRevocation($request, $auth, 'device', $deviceId);
+        }
+    }
+
     public function revoke(AuthContext $auth, Request $httpRequest, string $id): void
     {
         $this->interactive($auth);
@@ -169,8 +189,13 @@ final class QuickUnlockService
                 throw new HttpException(404, 'QUICK_UNLOCK_NOT_FOUND', 'Quick Unlock credential not found');
             }
         });
+        $this->auditRevocation($httpRequest, $auth, 'quick_unlock', $id);
+    }
+
+    private function auditRevocation(Request $httpRequest, AuthContext $auth, string $targetType, string $targetId): void
+    {
         try {
-            $this->audit->record($httpRequest, $auth->userId(), $auth->authType, 'quick_unlock.revoked', 'quick_unlock', $id, ['profile_version' => self::PROFILE]);
+            $this->audit->record($httpRequest, $auth->userId(), $auth->authType, 'quick_unlock.revoked', $targetType, $targetId, ['profile_version' => self::PROFILE]);
         } catch (Throwable) {
             // The revocation is already committed.
         }

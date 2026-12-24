@@ -39,6 +39,18 @@ final class QuickUnlockRepository
     public function updateAssertion(string $id,string $record,int $counter):void { $s=$this->pdo->prepare('UPDATE vault_quick_unlock_credentials SET credential_record=:r,signature_counter=:n,last_used_at=UTC_TIMESTAMP() WHERE quick_unlock_id=:q AND status="active"');$s->execute([':r'=>$record,':n'=>$counter,':q'=>$id]); }
     public function activate(string $id,string $wrapped,string $record,int $counter):void { $s=$this->pdo->prepare('UPDATE vault_quick_unlock_credentials SET status="active",wrapped_vault_key=:w,credential_record=:r,signature_counter=:n,activated_at=UTC_TIMESTAMP(),last_used_at=UTC_TIMESTAMP() WHERE quick_unlock_id=:q AND status="pending"');$s->bindValue(':w',$wrapped,PDO::PARAM_LOB);$s->bindValue(':r',$record);$s->bindValue(':n',$counter,PDO::PARAM_INT);$s->bindValue(':q',$id);$s->execute(); }
     public function revoke(int $userId,string $id):bool { $s=$this->pdo->prepare('UPDATE vault_quick_unlock_credentials SET status="revoked",revoked_at=UTC_TIMESTAMP() WHERE user_id=:u AND quick_unlock_id=:q AND status IN ("active","pending")');$s->execute([':u'=>$userId,':q'=>$id]);return$s->rowCount()===1; }
-    public function revokeByDevice(int $userId, string $deviceId): int { $s=$this->pdo->prepare('UPDATE vault_quick_unlock_credentials SET status="revoked",revoked_at=UTC_TIMESTAMP() WHERE user_id=:u AND device_id=:d AND status IN ("active","pending")');$s->execute([':u'=>$userId,':d'=>$deviceId]);return$s->rowCount(); }
+    public function revokeByDevice(int $userId, string $deviceId, ?string $exceptCredential = null): int
+    {
+        $sql = "UPDATE vault_quick_unlock_credentials SET status = 'revoked', revoked_at = UTC_TIMESTAMP()
+                WHERE user_id = :user_id AND device_id = :device_id AND status IN ('active', 'pending')";
+        $params = [':user_id' => $userId, ':device_id' => $deviceId];
+        if ($exceptCredential !== null) {
+            $sql .= ' AND quick_unlock_id <> :except_credential';
+            $params[':except_credential'] = $exceptCredential;
+        }
+        $statement = $this->pdo->prepare($sql);
+        $statement->execute($params);
+        return $statement->rowCount();
+    }
     public function findById(int $userId,string $id):?array { $s=$this->pdo->prepare('SELECT * FROM vault_quick_unlock_credentials WHERE user_id=:u AND quick_unlock_id=:q LIMIT 1');$s->execute([':u'=>$userId,':q'=>$id]);$r=$s->fetch();return is_array($r)?$r:null; }
 }
