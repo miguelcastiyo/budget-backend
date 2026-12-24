@@ -68,6 +68,11 @@ final class Request
         return $this->headers[strtolower($name)] ?? null;
     }
 
+    public function userAgentForStorage(): string
+    {
+        return mb_strcut(mb_scrub($this->header('User-Agent') ?? '', 'UTF-8'), 0, 255, 'UTF-8');
+    }
+
     /**
      * Correlation ID for logs, error reports and the X-Request-ID response
      * header. Echoes a well-formed incoming X-Request-ID, otherwise generates

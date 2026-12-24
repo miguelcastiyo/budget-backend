@@ -66,7 +66,7 @@ final class AuditLogger
             ':target_type' => $targetType,
             ':target_id' => $targetId,
             ':ip_address' => $this->ipAddress($request),
-            ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
+            ':user_agent' => $request->userAgentForStorage(),
             ':metadata' => $metadataJson,
         ]);
     }

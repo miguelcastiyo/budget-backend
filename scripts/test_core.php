@@ -35,6 +35,8 @@ $request = new Request('POST', '/api/v1/widgets/abc', '{"json_value":"from-json"
 $assert($request->header('content-type') === 'application/json', 'request headers are case-insensitive');
 $assert($request->input('json_value') === 'from-post', 'request input prefers form fields');
 $assert($request->json() === ['json_value' => 'from-json'], 'request decodes JSON');
+$agent = new Request('GET', '/', '', [], [], [], [], ['User-Agent' => "Browser\xFF/1.0"]);
+$assert(mb_check_encoding($agent->userAgentForStorage(), 'UTF-8'), 'stored user agent survives invalid UTF-8 bytes');
 
 $router = new Router();
 $router->add('GET', '/widgets/{widget_id}', static fn(Request $request, array $params): Response => Response::json(['widget_id' => $params['widget_id']]));

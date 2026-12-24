@@ -60,7 +60,7 @@ final class SessionIssuer
             ':csrf_token_hash' => $csrfTokenHash,
             ':client_type' => $clientType,
             ':ip_address' => $this->sessionIpAddress($request),
-            ':user_agent' => substr((string) ($request->header('User-Agent') ?? ''), 0, 255),
+            ':user_agent' => $request->userAgentForStorage(),
             ':authenticated_at' => $lastAuthenticatedAt === null ? null : gmdate('Y-m-d H:i:s', $lastAuthenticatedAt),
             ':expires_at' => $expiresAt,
         ]);
@@ -82,6 +82,18 @@ final class SessionIssuer
     public static function csrfToken(string $sessionId, string $secret): string
     {
         return hash_hmac('sha256', 'budget/session-csrf/v1/' . $sessionId, $secret);
+    }
+
+    public function clientType(Request $request, mixed $value): string
+    {
+        $clientType = $value ?? 'web';
+        if (!in_array($clientType, ['web', 'native'], true)) {
+            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
+                ['field' => 'client_type', 'message' => 'must be web or native'],
+            ]);
+        }
+        $this->requireWebOrigin($request, $clientType);
+        return $clientType;
     }
 
     public function requireWebOrigin(Request $request, string $clientType): void

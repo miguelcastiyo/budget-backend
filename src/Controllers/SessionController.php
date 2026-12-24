@@ -40,18 +40,11 @@ final class SessionController
 
         $email = strtolower(trim((string) ($payload['email'] ?? '')));
         $password = (string) ($payload['password'] ?? '');
-        $clientType = (string) ($payload['client_type'] ?? 'web');
-
         if (!filter_var($email, FILTER_VALIDATE_EMAIL) || $password === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
-        if (!in_array($clientType, ['web', 'native'], true)) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'client_type', 'message' => 'must be web or native'],
-            ]);
-        }
 
-        $this->sessions->requireWebOrigin($request, $clientType);
+        $clientType = $this->sessions->clientType($request, $payload['client_type'] ?? null);
         $stmt = $this->pdo->prepare('SELECT id FROM users WHERE email = :email AND is_active = 1 LIMIT 1');
         $stmt->execute([':email' => $email]);
         $user = $stmt->fetch();
@@ -67,8 +60,7 @@ final class SessionController
 
         // Match password reset's account-first lock order. Recheck the exact
         // hash already verified so password verification runs outside the lock.
-        $this->pdo->beginTransaction();
-        try {
+        $session = (new SessionTransaction($this->pdo))->run(function () use ($userId, $email, $credential, $clientType, $request): array {
             $account = $this->pdo->prepare('SELECT (is_active = 1 AND email = :email) FROM users WHERE id = :id FOR UPDATE');
             $account->execute([':id' => $userId, ':email' => $email]);
             if ((int) $account->fetchColumn() !== 1) {
@@ -81,14 +73,8 @@ final class SessionController
             }
 
             $this->passwords->markUsed($userId);
-            $session = $this->sessions->create($userId, $clientType, $request);
-            $this->pdo->commit();
-        } catch (\Throwable $e) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $e;
-        }
+            return $this->sessions->create($userId, $clientType, $request);
+        });
 
         return $this->sessions->respond($userId, $session, $clientType);
     }
@@ -99,20 +85,12 @@ final class SessionController
 
         $googleIdToken = trim((string) ($payload['google_id_token'] ?? ''));
         $inviteToken = trim((string) ($payload['invite_token'] ?? ''));
-        $clientType = (string) ($payload['client_type'] ?? 'web');
-
         if ($googleIdToken === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
                 ['field' => 'google_id_token', 'message' => 'is required'],
             ]);
         }
-        if (!in_array($clientType, ['web', 'native'], true)) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'client_type', 'message' => 'must be web or native'],
-            ]);
-        }
-
-        $this->sessions->requireWebOrigin($request, $clientType);
+        $clientType = $this->sessions->clientType($request, $payload['client_type'] ?? null);
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
         $googleAvatarUrl = UserProfileRules::normalizeAvatarUrl($googleIdentity['picture'] ?? null);
 

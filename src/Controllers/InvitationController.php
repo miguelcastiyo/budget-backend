@@ -356,7 +356,7 @@ SQL;
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
         PasswordPolicy::assertAcceptable($password);
-        $clientType = $this->acceptanceClientType($request, $payload);
+        $clientType = $this->sessions->clientType($request, $payload['client_type'] ?? null);
         return $this->acceptance->accept($request, $inviteToken, $displayName, $clientType, $password);
     }
 
@@ -370,21 +370,9 @@ SQL;
         if ($inviteToken === '' || $googleIdToken === '') {
             throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed');
         }
-        $clientType = $this->acceptanceClientType($request, $payload);
+        $clientType = $this->sessions->clientType($request, $payload['client_type'] ?? null);
         $googleIdentity = $this->googleTokens->verifyIdToken($googleIdToken);
         return $this->acceptance->accept($request, $inviteToken, $displayName, $clientType, $googleIdentity, $payload['challenge_id'] ?? null);
-    }
-
-    private function acceptanceClientType(Request $request, array $payload): string
-    {
-        $clientType = (string) ($payload['client_type'] ?? 'web');
-        if (!in_array($clientType, ['web', 'native'], true)) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'client_type', 'message' => 'must be web or native'],
-            ]);
-        }
-        $this->sessions->requireWebOrigin($request, $clientType);
-        return $clientType;
     }
 
     private function parseInviteExpiry(string $expiresAtInput): string

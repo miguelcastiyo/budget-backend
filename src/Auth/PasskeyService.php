@@ -191,13 +191,7 @@ final class PasskeyService
 
     public function signIn(Request $request, array $payload): Response
     {
-        $clientType = (string) ($payload['client_type'] ?? 'web');
-        if (!in_array($clientType, ['web', 'native'], true)) {
-            throw new HttpException(422, 'VALIDATION_ERROR', 'Request validation failed', [
-                ['field' => 'client_type', 'message' => 'must be web or native'],
-            ]);
-        }
-        $this->sessions->requireWebOrigin($request, $clientType);
+        $clientType = $this->sessions->clientType($request, $payload['client_type'] ?? null);
         $challengeId = $this->challengeId($payload);
         $credential = $this->relyingParty->credential($payload);
 
